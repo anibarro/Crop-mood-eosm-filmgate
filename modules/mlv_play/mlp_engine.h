@@ -553,12 +553,12 @@ static void mlpe_measure(struct mlpl_cells *c)
 static void mlpe_check_gain(const void *frame, int w, int h, int bpp, int black14, int white14)
 {
     int g = mlpe_gain_x1000(black14, white14);
-    int guess = mlpe_gain_method;
-
-    /* until something better is known: what worked for other levels, or an even split */
     int shading, wb;
-    if (!mlpl_split(guess, g, &shading, &wb)) guess = g >= 4000 ? 4 : g >= 3000 ? 3 : 1;
-    mlpe_gain_method = guess;
+
+    /* until something better is known: the shading table alone.  It is the same for all colours, so if it
+     * cannot hold the gain the picture is dark; the white balance gains would turn it green. */
+    mlpe_gain_method = 1;
+    for (int m = 0; m <= MLPL_METHODS; m++) mlpt_diff[m] = -1;
     mlpe_gain_state = 2;
     mlpe_gain_wait = mlpe_gain_wait_next;
     mlpe_gain_wait_next = MIN(mlpe_gain_wait_next * 2, 256);
@@ -582,6 +582,7 @@ static void mlpe_check_gain(const void *frame, int w, int h, int bpp, int black1
     if (!mlpe_run_job()) goto done;
     mlpe_measure(&c[1]);
     int plain = mlpl_difference(&c[0], &c[1]);
+    mlpt_diff[0] = plain;
     if (!mlpl_can_tell(plain)) goto done;       /* too dark (lens cap, night) */
 
     int best = plain;
@@ -592,6 +593,7 @@ static void mlpe_check_gain(const void *frame, int w, int h, int bpp, int black1
         if (!mlpe_run_job()) continue;
         mlpe_measure(&c[1]);
         int diff = mlpl_difference(&c[0], &c[1]);
+        mlpt_diff[m] = diff;
         if (diff < best)
         {
             best = diff;
@@ -681,6 +683,9 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
         else if (mlpe_gain_state == 0 || (mlpe_gain_state == 2 && lines == 0))
             mlpe_check_gain(frame, w, h, bpp, black14, white14);
     }
+    mlpt_white = white14;
+    mlpt_method = needs_gain && mlpe_gain_state ? mlpe_gain_method : 0;
+    mlpt_state = needs_gain ? mlpe_gain_state : 0;
     mlpe_set_tables(needs_gain && mlpe_gain_state ? mlpe_gain_method : 0, needs_gain ? mlpe_gain_x1000(black14, white14) : 1000);
 
     /* MLP4g: every bit depth in place (no CPU copy), unless its in-place mode failed before;

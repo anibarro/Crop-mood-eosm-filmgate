@@ -331,3 +331,13 @@ render task gives it back as soon as the engine has read it, before the scaling.
 buffers then keep the card and the decoder/engine busy at the same time; the limit is decode + develop
 (53 + 15 ms, one piece of hardware).  `wait` is now the decoder without a free buffer, `slot` the reader
 without a free compressed one: a high `slot` is normal, the decoder is the slower side.
+
+### Dual ISO clips were green
+
+The gain check of clips with a lowered white level took cells 12 rows apart, all of the same exposure of a
+Dual ISO clip: too dark, or blown out.  Without a result it guessed white balance x4, and those gains can
+clip for red and blue first.  Now the cells come from both exposures, wrong colours count more than wrong
+brightness, and the guess is the shading table alone.  The third line of the timings shows `white`, `gain`
+split / 1 checked, 2 guessed, and `diff` without a gain and with splits 1..5.
+
+Large clips no longer ask for a third frame buffer: 14.3 fps with two, 14.4 with three.

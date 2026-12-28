@@ -2254,6 +2254,7 @@ struct mlp_dec_job
     frame_buf_t *buffer;        /* NULL: take a free one when decoding starts, for the frame described in meta */
     frame_buf_t meta;
     uint32_t alloc_size, alloc_min, edge_size;
+    int two;                    /* two frame buffers are enough */
     struct memSuite *suite;
     int slot, out_bpp, xres, yres, bpp_in, black, white;
 };
@@ -2301,6 +2302,17 @@ static int mlp_fit_buffer(frame_buf_t *buffer, uint32_t frame_size, uint32_t all
     return res;
 }
 
+/* Large clips for the engine do with two frame buffers: the decoder and the engine take turns.  Asking for a
+ * third that does not fit takes time, and the full picture on pause needs the memory.  1: this one is gone */
+static int mlp_drop_buffer(frame_buf_t *b)
+{
+    if (mlv_play_frame_bufs <= 2) return 0;
+    mlv_play_frame_bufs--;
+    if (b->frameBuffer) fio_free(b->frameBuffer);
+    free(b);
+    return 1;
+}
+
 /* a free frame buffer with the job's description; NULL if the frame is not wanted any more */
 static frame_buf_t *mlp_dec_get_buffer(struct mlp_dec_job *j)
 {
@@ -2313,6 +2325,7 @@ static frame_buf_t *mlp_dec_get_buffer(struct mlp_dec_job *j)
         if (mlp_dec_quit && ++quit_wait > 10) return NULL;
         if (msg_queue_receive(mlv_play_queue_empty, &b, 100)) continue;
 
+        if (j->two && mlp_drop_buffer(b)) continue;
         int fit = mlp_fit_buffer(b, j->meta.frameSize, j->alloc_size, j->alloc_min, j->meta.edgeRoom, j->edge_size);
         if (fit)
         {
@@ -2890,8 +2903,11 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             }
 
             int fit = 1;
+            int two = engine_p14 && edge_room && (main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92);
+            if (!late && two && mlp_drop_buffer(buffer)) continue;
             if (late)
             {
+                mlp_dec_jobs[mlp_slot].two = two;
                 /* what the decoder needs to know to get a buffer */
                 buffer->frameSize = frame_size;
                 buffer->edgeRoom = edge_room;

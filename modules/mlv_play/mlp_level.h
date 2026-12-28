@@ -69,14 +69,15 @@ static inline void mlpl_measure(struct mlpl_cells *c, const uint8_t *pic, int pi
     c->mean = total / (MLPL_CX * MLPL_CY);
 }
 
-/* average difference x10, brightness and colour */
+/* average difference x10, brightness and colour.  Colour counts double: with no exact match, a picture that is
+ * a bit dark is better than a green one */
 static inline int mlpl_difference(const struct mlpl_cells *a, const struct mlpl_cells *b)
 {
     int sum = 0;
     for (int k = 0; k < MLPL_CX * MLPL_CY; k++)
     {
         int y = a->y[k] - b->y[k], u = a->u[k] - b->u[k], v = a->v[k] - b->v[k];
-        sum += 2 * (y < 0 ? -y : y) + (u < 0 ? -u : u) + (v < 0 ? -v : v);
+        sum += 2 * (y < 0 ? -y : y) + 4 * ((u < 0 ? -u : u) + (v < 0 ? -v : v));
     }
     return sum * 5 / (MLPL_CX * MLPL_CY);
 }
@@ -96,7 +97,8 @@ static inline int mlpl_same(int diff, int plain, int mean)
 /* ---- the small picture ---- */
 
 /* For the check only: half as wide as the clip, with 1 / (2 * step) of its rows.  Complete 2x2 Bayer
- * cells, so the colour order stays. */
+ * cells, so the colour order stays.  Dual ISO clips change the exposure every two rows: the cells come
+ * from both exposures in turn (they are an odd number of cells apart). */
 
 static inline int mlpl_check_step(int h)
 {
@@ -110,7 +112,8 @@ static inline int mlpl_clamp(int s, int n)
 }
 static inline int mlpl_half_row(int i, int h, int step)     /* clip row for row i of the small picture */
 {
-    return mlpl_clamp(12 + 4 * step * ((i >> 1) - 6) + (i & 1), h);
+    int cell = (i >> 1) - 6;
+    return mlpl_clamp(12 + 4 * step * cell + 2 * (cell & 1) + (i & 1), h);
 }
 static inline int mlpl_half_col(int x, int w)
 {

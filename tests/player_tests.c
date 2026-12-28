@@ -307,6 +307,17 @@ static void test_half(int w, int h, int bpp)
     int rows = MIN(valid_h + MLPS_MARGIN + 2, mlpe.in_h - 1), blocks = MIN((valid_w + 48 + 7) / 8, mlpe.in_w / 8);
     if (valid_h > mlpe.out_h || rows < valid_h + MLPS_MARGIN + 1 || blocks * 8 < MIN(valid_w, mlpe.out_w) + 48)
         { printf("%dx%d: not enough input\n", w, h); fails++; }
+    /* Dual ISO: as many rows of each exposure, and in order */
+    int bright = 0, last = -1, inside = 0;
+    for (int y = 0; y < rows; y++)
+    {
+        int s = mlpl_half_row(y, h, step);
+        if (s < 2 || s >= h - 2) continue;
+        inside++; bright += (s >> 1) & 1;
+        if (s <= last) { printf("rows out of order\n"); fails++; break; }
+        last = s;
+    }
+    if (inside < 100 || abs(2 * bright - inside) > 4) { printf("%dx%d: %d of %d rows are bright\n", w, h, bright, inside); fails++; }
     int pitch = mlpe.in_pitch, size = pitch * rows;
     uint8_t *dst = malloc(size + 64);
     for (int l = 0; l < 2; l++)
@@ -364,6 +375,12 @@ static void test_compare(void)
             if (mlpl_same(mlpl_difference(&ref, &c), plain, ref.mean)) { printf("wrong colours accepted\n"); fails++; }
         }
     }
+    /* no exact match: rather a bit dark than without its colour */
+    picture(p, w, h, 0.5, 1, 1, 1);     mlpl_measure(&ref, p, w * 2, w, h);
+    picture(p, w, h, 0.5, 0.6, 1, 1);   mlpl_measure(&c, p, w * 2, w, h);
+    int dark = mlpl_difference(&ref, &c);
+    picture(p, w, h, 0.5, 1, -1, 1);    mlpl_measure(&c, p, w * 2, w, h);
+    if (mlpl_difference(&ref, &c) <= dark) { printf("wrong colours preferred\n"); fails++; }
     picture(p, w, h, 0, 1, 1, 1);  mlpl_measure(&ref, p, w * 2, w, h);
     picture(p, w, h, 0, 1, 1, 1);  mlpl_measure(&c, p, w * 2, w, h);
     if (mlpl_can_tell(mlpl_difference(&ref, &c))) { printf("black frame used\n"); fails++; }
