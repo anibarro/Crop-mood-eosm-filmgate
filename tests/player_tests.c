@@ -463,20 +463,39 @@ static int dual_of(int bpp, double ratio, int first, double bright, int range)
         if (bpp == 14) pack((uint16_t *)(f + y * row), px, w, 14);
         else for (int x = 0; x < w; x++) ((uint16_t *)(f + y * row))[x] = px[x] << 2;
     }
-    int r = mlps_dual_iso(f, bpp, w, h, 2048, range);
+    int votes[5], r = mlps_dual_iso(f, bpp, w, h, 2048, range, votes);
     free(px); free(f);
     return r;
 }
 
+/* the header of a clip: blocks of 4 name, 4 size, 8 time, contents */
+static int tag_of(const char *names, uint32_t mode, int len)
+{
+    static uint8_t f[4096];
+    int pos = 0;
+    memset(f, 0, sizeof(f));
+    for (; *names; names += 4)
+    {
+        uint32_t size = !memcmp(names, "MLVI", 4) ? 52 : !memcmp(names, "DISO", 4) ? 24 : !memcmp(names, "VIDF", 4) ? 100000 : 180;
+        memcpy(f + pos, names, 4); memcpy(f + pos + 4, &size, 4);
+        if (size == 24) memcpy(f + pos + 16, &mode, 4);
+        pos += size == 100000 ? 200 : size;
+    }
+    return mlps_dual_tag(f, len ? len : (int) sizeof(f));
+}
+
 static void test_dual(void)
 {
+    if (tag_of("MLVIRAWIRAWCDISONULLVIDF", 1, 0) != 1 || tag_of("MLVIRAWIDISOVIDF", 0, 0) != 0 || tag_of("MLVIRAWINULLVIDFDISO", 1, 0) != -1
+        || tag_of("MLVIRAWIDISO", 1, 250) != -1 || tag_of("", 1, 0) != -1 || tag_of("MLVI", 1, -1) != -1) { printf("Dual ISO block\n"); fails++; }
     static const int range[] = { 852, 1692, 3512, 14152 };
     for (int i = 0; i < 4; i++)
         for (int b = 14; b <= 16; b += 2)
         {
             if (dual_of(b, 1, 0, 0.8, range[i]) != 0) { printf("one exposure taken for two (%d)\n", range[i]); fails++; }
-            if (dual_of(b, 0.125, 0, 0.8, range[i]) != 1 || dual_of(b, 0.25, 2, 1.5, range[i]) != 1
-                || dual_of(b, 0.5, 0, 0.6, range[i]) != 1) { printf("two exposures not seen (%d, %d bit)\n", range[i], b); fails++; }
+            for (int first = 0; first < 4; first++)
+                if (dual_of(b, 0.125, first, 0.8, range[i]) != 1 || dual_of(b, 0.25, first, 1.5, range[i]) != 1
+                    || dual_of(b, 0.5, first, 0.6, range[i]) != 1) { printf("two exposures not seen (%d, %d bit, row %d)\n", range[i], b, first); fails++; }
             if (dual_of(b, 1, 0, 0, range[i]) != -1) { printf("black frame decided\n"); fails++; }
         }
     /* made smaller by 2 or 4 with a scaler that averages: what is left of the lines */

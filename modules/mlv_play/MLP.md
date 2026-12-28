@@ -355,6 +355,9 @@ The info panel shows the depth the clip was recorded with (from its white level)
 
 The exposure changes every two rows, and scaling to the screen in one step left lines.  `mlp_dual.h`: the
 picture is first made smaller by 4 (or 2) rows on the resizer, then scaled.  Two passes of the resizer, no
-work per frame on the CPU.  Dual ISO is seen in the first frame (a few samples), as the DISO block of clips
-recorded before December 2026 has a time after the last frame.  Zoomed in, the rows are shown as they are.
-Third diagnostic line: `dual /N` rows combined, `lines` what is left with two rows (from row 0, from row 1).
+work per frame on the CPU.  Dual ISO is taken from the DISO block, read in file order (in clips recorded
+before December 2026 its time is after the last frame), or seen in the first frame: rows two apart, as the
+pairs can start on an odd row.
+Zoomed in, the rows are shown as they are.
+Third diagnostic line: `dual P T (samples) /N lines A B`: P seen in the picture (1, 0, -2 cannot tell), T in the
+clip, N rows combined, A B what is left with two rows (from row 0, from row 1).

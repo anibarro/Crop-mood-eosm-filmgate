@@ -21,6 +21,8 @@ static volatile int mlpt_on = 0;
 
 /* Dual ISO: rows combined before scaling, and the lines left with two (from row 0, from row 1) */
 static int mlpt_combine, mlpt_lines[2] = { -1, -1 };
+/* seen in the picture (1 yes, 0 no, -2 cannot tell), written in the clip; samples of mlps_dual_iso */
+static int mlpt_dual[2] = { -1, -1 }, mlpt_votes[5];
 
 /* lowered white level: the clip's level, the gain split in use, 1 checked / 2 not, and the differences
  * without a gain and with each split (-1: not tried) */
@@ -77,10 +79,9 @@ static void mlpt_text(char *a, char *b, char *c, int len)
     snprintf(b, len, "row/%d  eng %d.%d (lock %d.%d)  scale %d.%d  flip %d.%d  all %d.%d  err %d %d %d %d %d %d",
              mlpt.step, MLPT_F(MLPT_DEVELOP), MLPT_F(MLPT_LOCK), MLPT_F(MLPT_SCALE), MLPT_F(MLPT_FLIP), MLPT_F(MLPT_FRAME),
              mlpt.err[0], mlpt.err[1], mlpt.err[2], mlpt.err[3], mlpt.err[4], mlpt.err[5]);
-    int skipped = mlpt_per(mlpt.skipped);
-    snprintf(c, len, "slot %d.%d skip %d.%d  white %d gain %d/%d  diff %d %d  dual /%d lines %d %d",
-             MLPT_F(MLPT_SLOT), skipped / 10, skipped % 10, mlpt_white, mlpt_method, mlpt_state,
-             mlpt_diff[0], mlpt_diff[mlpt_method & 7], mlpt_combine, mlpt_lines[0], mlpt_lines[1]);
+    snprintf(c, len, "dual %d %d (%d %d %d %d %d) /%d lines %d %d  gain %d/%d diff %d",
+             mlpt_dual[0], mlpt_dual[1], mlpt_votes[0], mlpt_votes[1], mlpt_votes[2], mlpt_votes[3], mlpt_votes[4],
+             mlpt_combine, mlpt_lines[0], mlpt_lines[1], mlpt_method, mlpt_state, mlpt_diff[mlpt_method & 7]);
 }
 
 #endif

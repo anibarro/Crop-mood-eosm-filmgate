@@ -1749,7 +1749,7 @@ static int mlpe_blit_hw(frame_buf_t *buffer, struct vram_info *vram, int y1, int
     uint8_t *dst = base + dy0 * pitch + dx0 * 2;
     uint32_t t = mlpt_now();
     int scaled = 0;
-    if ((mlp_dual == 1 || (mlp_dual == -2 && buffer->messages.dual_iso)) && !mlv_play_zoom)
+    if ((mlp_dual == 1 || buffer->messages.dual_iso) && !mlv_play_zoom)
     {
         scaled = mlpe_blit_dual(src, mlpe.out_pitch, sx1 - sx0, sy1 - sy0, dst, pitch, dx1 - dx0, dy1 - dy0);
     }
@@ -1893,8 +1893,10 @@ static int mlv_play_render_frame(frame_buf_t *buffer, frame_buf_t *release)
                 int bits16 = buffer->bitDepth == 16 ? 2 : 0;
                 sync_caches();      /* the frame came by DMA */
                 int d = mlps_dual_iso(CACHEABLE(buffer->frameBufferAligned), buffer->bitDepth, buffer->xRes, buffer->yRes,
-                                      buffer->blackLevel >> bits16, (buffer->whiteLevel - buffer->blackLevel) >> bits16);
+                                      buffer->blackLevel >> bits16, (buffer->whiteLevel - buffer->blackLevel) >> bits16, mlpt_votes);
                 mlp_dual = d < 0 ? -2 : d;
+                mlpt_dual[0] = mlp_dual;
+                mlpt_dual[1] = buffer->messages.dual_iso;
                 dual_t = get_ms_clock();
             }
             if (mlpe_develop(buffer->frameBufferAligned, buffer->xRes, buffer->yRes, buffer->bitDepth, buffer->blackLevel, buffer->whiteLevel, mlv_play_lines(buffer), buffer->edgeRoom != 0))
@@ -2609,6 +2611,17 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
     /* The index is time-sorted: WAVI need not precede the first VIDF. */
     if (mlv_play_sound)
         mlpa_prepare(filename, chunk_files, chunk_count, xrefs, block_xref->entryCount);
+
+    /* in one read; the blocks before the first frame are small */
+    uint8_t *head = fio_malloc(0x4000);
+    if (head)
+    {
+        FIO_SeekSkipFile(chunk_files[0], 0, SEEK_SET);
+        int len = FIO_ReadFile(chunk_files[0], UNCACHEABLE(head), 0x4000);
+        dual_iso = mlps_dual_tag(UNCACHEABLE(head), len) == 1;
+        FIO_SeekSkipFile(chunk_files[0], 0, SEEK_SET);
+        fio_free(head);
+    }
 
     uint64_t *file_end = malloc(chunk_count * sizeof(uint64_t));
     for (uint32_t i = 0; file_end && i < chunk_count; i++)
