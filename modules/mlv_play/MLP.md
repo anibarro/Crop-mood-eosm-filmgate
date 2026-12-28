@@ -341,3 +341,11 @@ brightness, and the guess is the shading table alone.  The third line of the tim
 split / 1 checked, 2 guessed, and `diff` without a gain and with splits 1..5.
 
 Large clips no longer ask for a third frame buffer: 14.3 fps with two, 14.4 with three.
+
+### 10-bit clips: 16x within 12 bits
+
+On the camera none of the splits was better than no gain for 10-bit clips (white 2900, 16.6x): differences
+1519 without, 1625 / 2597 / 1888 with 1..3.  The entries went over 4095, and seem to wrap.  Now they are
+limited, and shading 8x with white balance 2x gives 16x.  All splits are tried and the closest is used.
+Clipped areas are pink when the gain is too small, as they do not reach the level where all colours clip.
+The info panel shows the depth the clip was recorded with (from its white level), not the 14 bits of the container.

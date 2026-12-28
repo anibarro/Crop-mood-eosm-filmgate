@@ -272,20 +272,29 @@ static void test_step(void)
 
 static void test_split(void)
 {
-    static const int whites[] = { 2870, 2900, 2965, 3740, 3817, 3895, 5560, 5735, 11000 };
+    static const int whites[] = { 2870, 2900, 2965, 3740, 3817, 3895, 5336, 5560, 5735, 11000 };
+    static const int bits[] = { 10, 10, 10, 11, 11, 11, 12, 12, 12, 14 };
     for (int i = 0; i < COUNT(whites); i++)
     {
-        int g = (16200 - 2048) * 1000 / (whites[i] - 2048), n = 0, a, b;
+        int g = (16200 - 2048) * 1000 / (whites[i] - 2048);
+        struct mlpl_split s;
         for (int m = 1; m <= MLPL_METHODS; m++)
         {
-            if (!mlpl_split(m, g, &a, &b)) continue;
-            n++;
-            double got = (double) a * b / 1e6, want = g / 1e3;
-            if (fabs(got / want - 1) > 0.005 || a < 1000 || b < 1000) { printf("split %d of %.1f gives %.1f\n", m, want, got); fails++; }
+            if (!mlpl_get_split(m, g, &s)) { printf("no split %d\n", m); fails++; continue; }
+            if ((int) mlpl_entry(0x475, s.shading, s.max) > s.max || (int) mlpl_entry(0x7F0, s.wb, s.max) > s.max
+                || s.shading < 1000 || s.wb < 1000) { printf("split %d does not fit\n", m); fails++; }
         }
-        if (n < (g >= 3000 ? 3 : 2)) { printf("gain %d: only %d ways\n", g, n); fails++; }
-        if (mlpl_split(0, g, &a, &b)) { printf("method 0\n"); fails++; }
+        /* the first guess: right in the middle of the picture, and the white balance is kept */
+        mlpl_get_split(mlpl_first_guess(g), g, &s);
+        double red = mlpl_entry(0x7F0, s.wb, s.max) / 2032., green = mlpl_entry(0x400, s.wb, s.max) / 1024.;
+        double got = mlpl_entry(512, s.shading, s.max) / 512. * green, want = g / 1e3;
+        /* 12 bits hold 16.1x: 0.1 stop less than the oldest 10-bit clips (2870) need */
+        if (got / want < 0.93 || got / want > 1.01) { printf("%d: gain %.2f instead of %.2f\n", whites[i], got, want); fails++; }
+        if (fabs(red / green - 1) > 0.01) { printf("%d: colours change\n", whites[i]); fails++; }
+        if (mlpl_get_split(0, g, &s)) { printf("method 0\n"); fails++; }
+        if (mlpl_real_bits(14, 2048, whites[i]) != bits[i]) { printf("white %d: wrong depth\n", whites[i]); fails++; }
     }
+    if (mlpl_real_bits(14, 2048, 16200) != 14 || mlpl_real_bits(12, 512, 4000) != 12) { printf("wrong depth\n"); fails++; }
 }
 
 static void test_half(int w, int h, int bpp)

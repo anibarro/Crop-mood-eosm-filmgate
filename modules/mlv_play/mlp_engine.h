@@ -511,27 +511,28 @@ static int mlpe_run_job(void)
  * tables the develop job loads every time (configure FF42CBA4):
  *   PPR table -> C0F08D1C (lens shading gain, 16-bit entries, 512 = 1.0), the photo's table x gain
  *   obinteg table -> C0F0E000: the four channel gains at words 21/25/29/33 (0x400 = 1.0)
- * A split of the gain (mlpl_split) is used only if its picture matches the exact one. */
+ * The split of the gain (mlpl_get_split) with the picture closest to the exact one is used. */
 static void mlpe_set_tables(int method, int gain_x1000)
 {
     if (mlpe_gain_tables == method && (method == 0 || mlpe_gain_tables_g == gain_x1000)) return;
     mlpe_gain_tables_g = gain_x1000;
     memcpy(mlpe_ppr, mlp3_tab_ppr, sizeof(mlpe_ppr));
     memcpy(mlpe_obi, mlp3_tab_obinteg, sizeof(mlpe_obi));
-    int shading, wb;
-    if (mlpl_split(method, gain_x1000, &shading, &wb))
+    struct mlpl_split sp;
+    if (mlpl_get_split(method, gain_x1000, &sp))
     {
         for (int i = 0; i < 128; i++)
         {
-            uint32_t lo = MIN((mlpe_ppr[i] & 0xFFFF) * shading / 1000, 0xFFFF);
-            uint32_t hi = MIN((mlpe_ppr[i] >> 16) * shading / 1000, 0xFFFF);
-            mlpe_ppr[i] = lo | (hi << 16);
+            mlpe_ppr[i] = mlpl_entry(mlpe_ppr[i] & 0xFFFF, sp.shading, sp.max)
+                        | mlpl_entry(mlpe_ppr[i] >> 16, sp.shading, sp.max) << 16;
         }
         static const int idx[4] = { 21, 25, 29, 33 };
-        for (int i = 0; i < 4; i++)
-        {
-            mlpe_obi[idx[i]] = MIN(mlpe_obi[idx[i]] * wb / 1000, 0xFFFF);
-        }
+        for (int i = 0; i < 4; i++) mlpe_obi[idx[i]] = mlpl_entry(mlpe_obi[idx[i]], sp.wb, sp.max);
+
+        /* guesses, used only if the picture is closer with them: C0F0E0F8 is ML's "ISO push" (0x100: one
+         * stop) on DIGIC 4; C0F0E100..10C hold 0x800 for each channel, maybe 1.0 */
+        if (sp.extra == 1) mlpe_obi[62] |= 0x100;
+        if (sp.extra == 2) for (int i = 64; i < 68; i++) mlpe_obi[i] = 0xFFF;
     }
     mlpe.args[MLPE_A_PPR]     = (uint32_t) mlpe_ppr;
     mlpe.args[MLPE_A_OBINTEG] = (uint32_t) mlpe_obi;
@@ -553,11 +554,8 @@ static void mlpe_measure(struct mlpl_cells *c)
 static void mlpe_check_gain(const void *frame, int w, int h, int bpp, int black14, int white14)
 {
     int g = mlpe_gain_x1000(black14, white14);
-    int shading, wb;
-
-    /* until something better is known: the shading table alone.  It is the same for all colours, so if it
-     * cannot hold the gain the picture is dark; the white balance gains would turn it green. */
-    mlpe_gain_method = 1;
+    mlpe_gain_method = mlpl_first_guess(g);
+    mlpe_job_fast = 1;
     for (int m = 0; m <= MLPL_METHODS; m++) mlpt_diff[m] = -1;
     mlpe_gain_state = 2;
     mlpe_gain_wait = mlpe_gain_wait_next;
@@ -588,7 +586,6 @@ static void mlpe_check_gain(const void *frame, int w, int h, int bpp, int black1
     int best = plain;
     for (int m = 1; m <= MLPL_METHODS; m++)
     {
-        if (!mlpl_split(m, g, &shading, &wb)) continue;
         mlpe_set_tables(m, g);
         if (!mlpe_run_job()) continue;
         mlpe_measure(&c[1]);
@@ -600,7 +597,6 @@ static void mlpe_check_gain(const void *frame, int w, int h, int bpp, int black1
             mlpe_gain_method = m;
             mlpe_gain_state = 1;        /* the closest one is used, even if it is not exact */
         }
-        if (mlpl_same(diff, plain, c[0].mean)) break;
     }
     if (mlpe_gain_state == 1)
     {

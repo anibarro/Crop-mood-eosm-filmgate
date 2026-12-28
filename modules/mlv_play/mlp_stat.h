@@ -21,7 +21,7 @@ static volatile int mlpt_on = 0;
 
 /* lowered white level: the clip's level, the gain split in use, 1 checked / 2 not, and the differences
  * without a gain and with each split (-1: not tried) */
-static int mlpt_white, mlpt_method, mlpt_state, mlpt_diff[6] = { -1, -1, -1, -1, -1, -1 };
+static int mlpt_white, mlpt_method, mlpt_state, mlpt_diff[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 
 static inline uint32_t mlpt_now(void) { return (uint32_t) get_us_clock(); }
 
@@ -75,9 +75,9 @@ static void mlpt_text(char *a, char *b, char *c, int len)
              mlpt.step, MLPT_F(MLPT_DEVELOP), MLPT_F(MLPT_LOCK), MLPT_F(MLPT_SCALE), MLPT_F(MLPT_FLIP), MLPT_F(MLPT_FRAME),
              mlpt.err[0], mlpt.err[1], mlpt.err[2], mlpt.err[3], mlpt.err[4], mlpt.err[5]);
     int skipped = mlpt_per(mlpt.skipped);
-    snprintf(c, len, "slot %d.%d  sound %d.%d  skip x%d.%d  white %d gain %d/%d  diff %d %d %d %d %d %d",
-             MLPT_F(MLPT_SLOT), MLPT_F(MLPT_SOUND), skipped / 10, skipped % 10, mlpt_white, mlpt_method, mlpt_state,
-             mlpt_diff[0], mlpt_diff[1], mlpt_diff[2], mlpt_diff[3], mlpt_diff[4], mlpt_diff[5]);
+    snprintf(c, len, "slot %d.%d skip %d.%d  white %d gain %d/%d  %d %d %d %d %d %d %d %d",
+             MLPT_F(MLPT_SLOT), skipped / 10, skipped % 10, mlpt_white, mlpt_method, mlpt_state,
+             mlpt_diff[0], mlpt_diff[1], mlpt_diff[2], mlpt_diff[3], mlpt_diff[4], mlpt_diff[5], mlpt_diff[6], mlpt_diff[7]);
 }
 
 #endif

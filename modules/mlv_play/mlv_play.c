@@ -168,6 +168,7 @@ typedef struct
     char depth_codec[SCREEN_MSG_LEN];
     char lens_model[SCREEN_MSG_LEN];
     char lens_capture[SCREEN_MSG_LEN];
+    char dual_iso[16];      /* empty: a normal clip */
 } screen_msg_t;
 
 typedef struct 
@@ -1907,7 +1908,14 @@ static void mlp_draw_info(const screen_msg_t *m)
     mlpu_card(MLPU_SURFACE, 12, 5, 696, ph - 5);
     mlpu_card(MLPU_ACCENT, 24, 15, 70, 24);
     bmp_printf(FONT(FONT_SMALL, COLOR_BLACK, MLPU_ACCENT) | FONT_ALIGN_CENTER, 59, 21, "PAUSED");
-    mlpu_print_clipped(FONT(FONT_MED, COLOR_WHITE, MLPU_SURFACE), 106, 14, 333, m->topLeft);
+    mlpu_print_clipped(FONT(FONT_MED, COLOR_WHITE, MLPU_SURFACE), 106, 14, m->dual_iso[0] ? 220 : 333, m->topLeft);
+    if (m->dual_iso[0])
+    {
+        uint32_t font = FONT(FONT_SMALL, COLOR_BLACK, COLOR_WHITE);
+        int x = 106 + MIN(bmp_string_width(FONT_MED, m->topLeft), 220) + 12, w = bmp_string_width(font, m->dual_iso) + 14;
+        mlpu_card(COLOR_WHITE, x, 17, w, 20);
+        bmp_printf(font, x + 7, 21, "%s", m->dual_iso);
+    }
     mlpu_print_clipped(FONT(FONT_MONO_20, MLPU_MUTED, MLPU_SURFACE) | FONT_ALIGN_RIGHT, right, 15, 246, m->topRight);
     uint32_t video_font = FONT(FONT_MED, COLOR_WHITE, MLPU_SURFACE);
     uint32_t lens_font = video_font | FONT_ALIGN_RIGHT;
@@ -2486,6 +2494,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
     mlv_xref_hdr_t *block_xref = NULL;
     mlv_lens_hdr_t lens_block = {0};
     int have_lens = 0;
+    int dual_iso = 0;
     mlv_rawi_hdr_t rawi_block = {0};
     mlv_wavi_hdr_t wavi_block = {0};
     mlv_rtci_hdr_t rtci_block = {0};
@@ -2739,6 +2748,11 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 break;
             }
             have_lens = 1;
+        }
+        else if(!memcmp(buf.blockType, "DISO", 4))
+        {
+            mlv_diso_hdr_t diso_block;
+            if(FIO_ReadFile(in_file, &diso_block, sizeof(diso_block)) == sizeof(diso_block)) dual_iso = diso_block.dualMode != 0;
         }
         else if(!memcmp(buf.blockType, "RTCI", 4))
         {
@@ -3155,7 +3169,9 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 uint32_t fps100 = main_header.sourceFpsDenom ?
                     (uint32_t)((uint64_t) main_header.sourceFpsNom * 100 / main_header.sourceFpsDenom) : 0;
                 mlp_video_info(&buffer->messages, filename, rawi_block.xRes, rawi_block.yRes,
-                               fps100, rawi_block.raw_info.bits_per_pixel, main_header.videoClass);
+                               fps100, mlpl_real_bits(rawi_block.raw_info.bits_per_pixel, rawi_block.raw_info.black_level,
+                                                      rawi_block.raw_info.white_level), main_header.videoClass);
+                if (dual_iso) snprintf(buffer->messages.dual_iso, sizeof(buffer->messages.dual_iso), "DUAL ISO");
                 if (have_lens) mlp_lens_info(&buffer->messages, &lens_block);
                 if (rtci_block.timestamp)
                     snprintf(buffer->messages.topRight, SCREEN_MSG_LEN, "%02d.%02d.%04d  %02d:%02d",

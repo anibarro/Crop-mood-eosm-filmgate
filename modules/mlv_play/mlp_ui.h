@@ -1282,11 +1282,17 @@ static void mlpu_tile_draw(int col, int row, struct mlpu_thumb *t)
         bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, MLPU_SURFACE) | FONT_ALIGN_CENTER,
                    x + MLPU_TW - 40, y + MLPU_TH - 19, "%s", b);
     }
+    {
+        /* above the rows that mlpu_grid_intact looks at */
+        char name[32];
+        uint32_t font = FONT(FONT_SMALL, COLOR_WHITE, MLPU_SURFACE);
+        mlpu_fmt_name(name, sizeof(name), t->path);
+        int w = MIN(bmp_string_width(font, name) + 14, MLPU_TW - 14);
+        mlpu_card(MLPU_SURFACE, x + 7, y + 5, w, 17);
+        mlpu_print_clipped(font, x + 14, y + 8, w - 12, name);
+    }
     if (t->pic != 1)
     {
-        char name[32];
-        mlpu_fmt_name(name, sizeof(name), t->path);
-        bmp_printf(FONT(FONT_MED, COLOR_GRAY(70), COLOR_BG) | FONT_ALIGN_CENTER, x + MLPU_TW / 2, y + 30, "%s", name);
         if (t->pic < 0) bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(60), COLOR_BG) | FONT_ALIGN_CENTER, x + MLPU_TW / 2, y + 60, "no preview");
     }
     t->drawn = (t->info << 1) | (t->pic != 0);
