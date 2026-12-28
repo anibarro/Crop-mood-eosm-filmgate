@@ -288,3 +288,13 @@ whole frame.  The develop job reads it by DMA, so while a clip plays its row ste
 order stays): 738 rows instead of 2214.  Paused: every row.  Used from 1.8 MP, only when at least as many
 rows are left as the picture has lines on screen, not when zoomed in, and only for frames the engine
 reads in place.  If the job times out with the step, it is not used again until the player closes.
+
+### Lowered white level (mlp_level.h)
+
+Replaces the level table of MLP4f/5c/5d.  These clips are decoded to 14 bits and developed in place like all
+others; the engine makes the gain (about 15x for 10-bit, 4x for 12-bit clips).  On the first frame of a clip
+with new levels, up to five ways to split it between the shading table (C0F08D1C) and the channel gains
+(C0F0E000) are compared with an exact picture (cell averages of brightness and colour).  The first that
+matches is used, else the closest: playback never falls back to the CPU for this.  A frame too dark to tell
+gives a guess; the check is repeated on a later paused frame or the next clip.  The register widths are not
+known, so whether 15x can be reached exactly has to be seen on the camera.

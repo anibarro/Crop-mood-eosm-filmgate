@@ -9,6 +9,7 @@
 #include <math.h>
 #include "../modules/mlv_play/mlp_render.h"
 #include "../modules/mlv_play/mlp_skip.h"
+#include "../modules/mlv_play/mlp_level.h"
 
 /* core layout, copied from src/raw.h for the cross-check */
 struct raw_pixblock
@@ -265,9 +266,122 @@ static void test_step(void)
     printf("row step ok if no message above\n");
 }
 
+/* ---- clips with a lowered white level (mlp_level.h) ---- */
+
+static void test_split(void)
+{
+    static const int whites[] = { 2870, 2900, 2965, 3740, 3817, 3895, 5560, 5735, 11000 };
+    for (int i = 0; i < COUNT(whites); i++)
+    {
+        int g = (16200 - 2048) * 1000 / (whites[i] - 2048), n = 0, a, b;
+        for (int m = 1; m <= MLPL_METHODS; m++)
+        {
+            if (!mlpl_split(m, g, &a, &b)) continue;
+            n++;
+            double got = (double) a * b / 1e6, want = g / 1e3;
+            if (fabs(got / want - 1) > 0.005 || a < 1000 || b < 1000) { printf("split %d of %.1f gives %.1f\n", m, want, got); fails++; }
+        }
+        if (n < (g >= 3000 ? 3 : 2)) { printf("gain %d: only %d ways\n", g, n); fails++; }
+        if (mlpl_split(0, g, &a, &b)) { printf("method 0\n"); fails++; }
+    }
+}
+
+static void test_half(int w, int h, int bpp)
+{
+    int step = mlpl_check_step(h), row = w * bpp / 8;
+    uint32_t *px = malloc(w * h * 4);
+    uint16_t *src = calloc(h, row + 2), *lut = malloc(32768);
+    for (int i = 0; i < 16384; i++) lut[i] = (i * 5 + 3) & 16383;
+    for (int i = 0; i < w * h; i++) px[i] = rnd() & 0x3FFF;
+    for (int y = 0; y < h; y++)
+    {
+        if (bpp == 14) pack((uint16_t *)((uint8_t *) src + y * row), px + y * w, w, 14);
+        else for (int x = 0; x < w; x++) src[y * w + x] = px[y * w + x] << 2 | (x & 3);
+    }
+    /* sizes as in mlpe_small_input */
+    int gw = (w / 2) & ~7, gh = (h / (2 * step)) & ~1;
+    if (!mlpe_setup_geometry(gw, gh, 0, step, gh)) { printf("small geometry refused\n"); fails++; return; }
+    int valid_h = (mlps_shown_rows(h) / (2 * step)) & ~1, valid_w = ((w - 48) / 2) & ~1;
+    int rows = MIN(valid_h + MLPS_MARGIN + 2, mlpe.in_h - 1), blocks = MIN((valid_w + 48 + 7) / 8, mlpe.in_w / 8);
+    if (valid_h > mlpe.out_h || rows < valid_h + MLPS_MARGIN + 1 || blocks * 8 < MIN(valid_w, mlpe.out_w) + 48)
+        { printf("%dx%d: not enough input\n", w, h); fails++; }
+    int pitch = mlpe.in_pitch, size = pitch * rows;
+    uint8_t *dst = malloc(size + 64);
+    for (int l = 0; l < 2; l++)
+    {
+        memset(dst, 0xEE, size + 64);
+        mlpl_fill_half(dst, pitch, rows, blocks, (uint8_t *) src, bpp, w, h, step, l ? lut : NULL);
+        for (int i = 0; i < 64; i++) if (dst[size + i] != 0xEE) { printf("small picture too long\n"); fails++; break; }
+        for (int y = 0; y < rows; y++)
+            for (int x = 0; x < blocks * 8; x++)
+            {
+                int sy = mlpl_half_row(y, h, step), sx = mlpl_half_col(x, w), want = 0;
+                int ok = sy >= 0 && sy < h && sx >= 0 && sx < w && !((sx ^ x) & 1) && !((sy ^ y) & 1);
+                if (ok) { want = px[sy * w + sx]; if (l) want = lut[want]; }
+                if (!ok || core_get14(dst, pitch, x, y) != want)
+                    { printf("%dx%d %d bit: wrong pixel %d,%d\n", w, h, bpp, x, y); fails++; y = rows; break; }
+            }
+    }
+    free(px); free(src); free(lut); free(dst);
+}
+
+/* a developed picture: levels through a gain that may clip, or miss a colour */
+static void picture(uint8_t *p, int w, int h, double bright, double gain, double red, double clip)
+{
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+        {
+            double l = MIN(bright * (0.2 + 0.8 * x / w) * gain, clip);
+            p[(y * w + x) * 2 + 1] = (uint8_t) MIN(255.0, 255 * sqrt(l) + (rnd() & 3));
+            p[(y * w + x) * 2] = (x & 1) ? (uint8_t)(int8_t)(30 * red * sqrt(l)) : (uint8_t)(int8_t) -10;
+        }
+}
+
+static void test_compare(void)
+{
+    int w = 832, h = 1080;
+    uint8_t *p = malloc(w * h * 2);
+    static struct mlpl_cells ref, c;
+    for (int k = 0; k < 3; k++)
+    {
+        double b = k == 0 ? 0.9 : k == 1 ? 0.3 : 0.02;
+        picture(p, w, h, b, 1, 1, 1);        mlpl_measure(&ref, p, w * 2, w, h);
+        picture(p, w, h, b, 1 / 15., 1, 1);  mlpl_measure(&c, p, w * 2, w, h);
+        int plain = mlpl_difference(&ref, &c);
+        if (!mlpl_can_tell(plain)) { printf("brightness %.2f: cannot tell\n", b); fails++; }
+        if (mlpl_same(plain, plain, ref.mean)) { printf("no gain accepted\n"); fails++; }
+        picture(p, w, h, b, 1.02, 1, 1);     mlpl_measure(&c, p, w * 2, w, h);
+        if (!mlpl_same(mlpl_difference(&ref, &c), plain, ref.mean)) { printf("good gain refused at %.2f\n", b); fails++; }
+        picture(p, w, h, b, 0.5, 1, 1);      mlpl_measure(&c, p, w * 2, w, h);
+        if (mlpl_same(mlpl_difference(&ref, &c), plain, ref.mean)) { printf("half the gain accepted at %.2f\n", b); fails++; }
+        if (k == 0)
+        {
+            picture(p, w, h, b, 1, 1, 0.35); mlpl_measure(&c, p, w * 2, w, h);
+            if (mlpl_same(mlpl_difference(&ref, &c), plain, ref.mean)) { printf("clipped picture accepted\n"); fails++; }
+            picture(p, w, h, b, 1, -1, 1);   mlpl_measure(&c, p, w * 2, w, h);
+            if (mlpl_same(mlpl_difference(&ref, &c), plain, ref.mean)) { printf("wrong colours accepted\n"); fails++; }
+        }
+    }
+    picture(p, w, h, 0, 1, 1, 1);  mlpl_measure(&ref, p, w * 2, w, h);
+    picture(p, w, h, 0, 1, 1, 1);  mlpl_measure(&c, p, w * 2, w, h);
+    if (mlpl_can_tell(mlpl_difference(&ref, &c))) { printf("black frame used\n"); fails++; }
+    free(p);
+}
+
+static void test_level(void)
+{
+    test_split();
+    static const int size[][2] = { {1736,2214}, {1736,2928}, {1288,2214}, {2520,1080}, {1736,1160}, {1920,1080}, {1728,864}, {1280,540} };
+    for (int i = 0; i < COUNT(size); i++)
+        for (int b = 14; b <= 16; b += 2) test_half(size[i][0], size[i][1], b);
+    test_compare();
+    printf("lowered white level ok if no message above\n");
+}
+
 int main(void)
 {
     test_step();
+    test_level();
     test_yuv();
     int sizes[][2] = { {1736, 16}, {1280, 12}, {2520, 10}, {64, 6} };
     int bpps[] = { 10, 12, 14, 16 };

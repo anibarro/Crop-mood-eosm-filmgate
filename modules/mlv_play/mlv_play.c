@@ -109,6 +109,7 @@ static CONFIG_INT("play.dbuf3", mlv_play_dbuf, 1);   /* MLP10: on by default (fa
 
 static void mlp_retry_render_paths(void)
 {
+    if (mlpe_gain_state == 2) mlpe_gain_state = 0;      /* the gain was a guess: look at the next frame */
     mlpd.flips = 0;
     /* Retry the hardware path at the next clip or playback pass after failure. */
     if (mlpe.ok < 0) { mlpe.ok = 0; mlpe_timeouts = 0; }
@@ -1780,12 +1781,13 @@ static int mlpe_blit(frame_buf_t *buffer)
     return 1;
 }
 
-/* row step for this frame: while playing, large clips have rows to spare (mlp_skip.h) */
-static int mlv_play_row_step(frame_buf_t *buffer)
+/* screen lines for this frame while playing (large clips have rows to spare, mlp_skip.h); 0: paused */
+static int mlv_play_lines(frame_buf_t *buffer)
 {
-    if (mlv_play_paused || mlv_play_zoom || !buffer->edgeRoom) return 1;
+    if (mlv_play_paused) return 0;
+    if (mlv_play_zoom) return buffer->yRes;
     struct vram_info *vram = get_yuv422_vram();
-    if (!vram || vram->width < 2) return 1;
+    if (!vram || vram->width < 2) return buffer->yRes;
     int lines = RAW2LV_Y(buffer->yRes) - RAW2LV_Y(0);
     if (mlv_play_fullscreen)
     {
@@ -1794,7 +1796,7 @@ static int mlv_play_row_step(frame_buf_t *buffer)
         uint64_t ph = (uint64_t) buffer->yRes * MAX(buffer->aspectY, 1);
         lines = MAX(lines, (int) MIN(ph * vram->width / pw, (uint64_t) vram->height));
     }
-    return mlps_step(buffer->xRes, buffer->yRes, lines);
+    return MAX(lines, 1);
 }
 
 static void mlv_play_render_frame(frame_buf_t *buffer)
@@ -1818,7 +1820,7 @@ static void mlv_play_render_frame(frame_buf_t *buffer)
         int engine_done = 0;
         if (mlv_play_engine && mlpe.ok >= 0)
         {
-            if (mlpe_develop(buffer->frameBufferAligned, buffer->xRes, buffer->yRes, buffer->bitDepth, buffer->blackLevel, buffer->whiteLevel, mlv_play_row_step(buffer)))
+            if (mlpe_develop(buffer->frameBufferAligned, buffer->xRes, buffer->yRes, buffer->bitDepth, buffer->blackLevel, buffer->whiteLevel, mlv_play_lines(buffer), buffer->edgeRoom != 0))
             {
                 engine_done = mlpe_blit(buffer);
             }
@@ -2768,10 +2770,8 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 /* hw16: the decoder unpacks to 16 bits per pixel in hardware, the renderer reads plain words */
                 int output_bpp = (raw_twk_available() || (mlv_play_hw16 && !mlp_force_p14)) ? 16 : 14;
                 /* MLP4e: 14-bit LJ92 for the engine: let the decoder write 14-bit packed, the engine reads it in place */
-                /* (not for reduced white level clips: those need the level LUT of the 16-bit path, MLP4f) */
-                if (mlv_play_engine && mlpe.ok >= 0 && rawi_block.raw_info.bits_per_pixel == 14 && !raw_twk_available()
-                    && (!mlpe_needs_gain(rawi_block.raw_info.black_level, rawi_block.raw_info.white_level)
-                        || mlpe_hw_gain_ready(rawi_block.raw_info.black_level, rawi_block.raw_info.white_level)))
+                /* (lowered white level: the engine makes the gain, mlp_level.h) */
+                if (mlv_play_engine && mlpe.ok >= 0 && rawi_block.raw_info.bits_per_pixel == 14 && !raw_twk_available())
                 {
                     output_bpp = 14;
                 }

@@ -79,6 +79,7 @@ static const struct { uint32_t addr, instr, fnv; } mlpe_fp[] = {
 #define MLPE_HL(hi, lo) ((((uint32_t)(hi)) << 16) | ((uint32_t)(lo) & 0xFFFF))
 
 #include "mlp_skip.h"
+#include "mlp_level.h"
 
 struct mlpe_state
 {
@@ -104,7 +105,6 @@ struct mlpe_state
     int valid_w, valid_h;   /* MLP7b: output pixels made from real clip pixels (the rest read past the frame) */
     uint32_t *l8, *l28, *l32;
     /* last frame */
-    int gain_x100;    /* MLP4f: level correction for reduced white level clips */
 };
 
 static struct mlpe_state mlpe;
@@ -113,15 +113,16 @@ static struct mlpe_state mlpe;
 static struct semaphore *mlp_hw_sem = NULL;
 static int mlpe_timeouts = 0;      /* consecutive */
 static uint32_t mlpe_ppr[128], mlpe_obi[98];
-static int mlpe_gain_state = 0;          /* 0 not checked, 1 hardware gain works, -1 none works */
+static int mlpe_gain_state = 0;          /* 0 not checked, 1 checked, 2 frame too dark to tell: a guess */
 static int mlpe_gain_method = 0;
 static int mlpe_gain_black = -1, mlpe_gain_white = -1;
 static int mlpe_gain_tables = -1;        /* what the RAM tables hold now (method; 0 = default) */
-static int mlpe_gain_y[5];               /* mean luma: [0] CPU reference, [1..3] candidates, [4] uncorrected */
+static int mlpe_gain_wait = 0;           /* after a guess: paused redraws until the next try */
+static int mlpe_gain_wait_next = 1;
+static struct { int black, white, method; } mlpe_gain_known[8];  /* levels that were checked (method 0: free) */
+static int mlpe_gain_known_n = 0;
 
 static int mlpe_gain_tables_g = 0;
-static uint16_t *mlpe_lut = NULL;
-static int mlpe_lut_black = -1, mlpe_lut_white = -1;
 
 static uint32_t mlpe_fnv(const void *p, uint32_t n)
 {
@@ -241,7 +242,6 @@ static void mlpe_shutdown(void)
     if (mlpe.edge) { free(mlpe.edge); mlpe.edge = NULL; mlpe.edge_size = 0; }
     mlpe.bad_step = 0;
     if (mlpe.rd2) { fio_free(mlpe.rd2); mlpe.rd2 = NULL; }
-    if (mlpe_lut) { free(mlpe_lut); mlpe_lut = NULL; mlpe_lut_black = mlpe_lut_white = -1; }
     /* the lock entry is kept by Canon's resource manager; nothing to free here */
     /* MLP5b: also after a failure, so one bad clip does not turn the engine off for the next ones */
     mlpe.ok = 0;
@@ -354,41 +354,15 @@ static inline void mlpe_pack8(struct raw_pixblock *p, const uint16_t *v, int shi
     o[6] = ((g & 0x3) << 14) | h;
 }
 
-/* MLP4f: level LUT for clips that do not use the full 14-bit range
- * (mlv_lite's reduced bit depth lossless modes lower the white level, e.g. 3817):
- * 14-bit value -> black + (v - black) * (16200 - black) / (white - black). */
+/* MLP4f: clips that do not use the full 14-bit range (mlv_lite's reduced bit depth lossless modes lower
+ * the white level, e.g. 3817) need a gain: see mlp_level.h */
 #define MLPE_REF_WHITE 16200
 static int mlpe_needs_gain(int black14, int white14)
 {
     return white14 > black14 && white14 < 12000;
 }
-static const uint16_t *mlpe_get_lut(int black14, int white14)
-{
-    if (!mlpe_needs_gain(black14, white14)) return NULL;
-    if (!mlpe_lut) mlpe_lut = malloc(16384 * 2);
-    if (!mlpe_lut) return NULL;
-    if (mlpe_lut_black != black14 || mlpe_lut_white != white14)
-    {
-        int range = white14 - black14;
-        for (int v = 0; v < 16384; v++)
-        {
-            int o = black14 + (v - black14) * (MLPE_REF_WHITE - black14) / range;
-            mlpe_lut[v] = COERCE(o, 0, 16383);
-        }
-        mlpe_lut_black = black14; mlpe_lut_white = white14;
-    }
-    return mlpe_lut;
-}
-
-static inline void mlpe_pack8_lut(struct raw_pixblock *p, const uint16_t *v, const uint16_t *lut)
-{
-    uint16_t t[8];
-    for (int i = 0; i < 8; i++) t[i] = lut[v[i] >> 2];
-    mlpe_pack8(p, t, 0);
-}
-
 /* frame -> padded engine input; bpp 16 (values in the top bits) or 14 packed */
-static int mlpe_fill_input(const void *frame, int w, int h, int bpp, const uint16_t *lut)
+static int mlpe_fill_input(const void *frame, int w, int h, int bpp)
 {
     uint8_t *dst = CACHEABLE(mlpe.in) + mlpe.in_pitch;   /* row 0 stays dummy */
     if (bpp == 16)
@@ -399,12 +373,8 @@ static int mlpe_fill_input(const void *frame, int w, int h, int bpp, const uint1
         {
             struct raw_pixblock *p = (struct raw_pixblock *) (dst + y * mlpe.in_pitch);
             const uint16_t *s = src + y * w;
-            if (lut)
-                for (int k = 0; k < blocks; k++, s += 8)
-                    mlpe_pack8_lut(p + k, s, lut);
-            else
-                for (int k = 0; k < blocks; k++, s += 8)
-                    mlpe_pack8(p + k, s, 2);
+            for (int k = 0; k < blocks; k++, s += 8)
+                mlpe_pack8(p + k, s, 2);
         }
     }
     else if (bpp == 12)
@@ -447,37 +417,20 @@ static int mlpe_fill_input(const void *frame, int w, int h, int bpp, const uint1
     return 1;
 }
 
-/* MLP5c: reduced white level clips. 16-bit frame -> half size padded 14-bit input with the
- * level LUT: keeps one 2x2 Bayer quad out of every 4x4 (rows 0,1 of each 4, same for columns),
- * so the CFA order stays and the CPU touches a quarter of the pixels. The LCD shows ~720 px
- * anyway; Canon's resizer scales the rest. */
-static int mlpe_fill_input_dec2(const void *frame, int w2, int h2, int src_w, const uint16_t *lut)
+/* a small padded 14-bit copy of the frame, for mlpe_check_gain only */
+static int mlpe_small_input(const void *frame, int w, int h, int bpp, const uint16_t *lut, int setup)
 {
-    uint8_t *dst = CACHEABLE(mlpe.in) + mlpe.in_pitch;   /* row 0 stays dummy */
-    const uint16_t *src = CACHEABLE(frame);
-    int blocks = w2 / 8;
-    for (int y = 0; y < h2; y++)
+    int step = mlpl_check_step(h);
+    int gw = (w / 2) & ~7, gh = (h / (2 * step)) & ~1;
+    if (setup)
     {
-        int yi = ((y >> 1) << 2) + (y & 1);
-        const uint32_t *s = (const uint32_t *)(src + yi * src_w);
-        uint16_t *o = (uint16_t *)(dst + y * mlpe.in_pitch);
-        for (int k = 0; k < blocks; k++, s += 8, o += 7)
-        {
-            /* pixels 0,1 / 4,5 / 8,9 / 12,13 of 16: words 0, 2, 4, 6 */
-            uint32_t p0 = s[0], p1 = s[2], p2 = s[4], p3 = s[6];
-            uint32_t a = lut[(p0 & 0xFFFF) >> 2], b = lut[p0 >> 18];
-            uint32_t c = lut[(p1 & 0xFFFF) >> 2], d = lut[p1 >> 18];
-            uint32_t e = lut[(p2 & 0xFFFF) >> 2], f = lut[p2 >> 18];
-            uint32_t g = lut[(p3 & 0xFFFF) >> 2], h = lut[p3 >> 18];
-            o[0] = (a << 2) | (b >> 12);
-            o[1] = ((b & 0xFFF) << 4) | (c >> 10);
-            o[2] = ((c & 0x3FF) << 6) | (d >> 8);
-            o[3] = ((d & 0xFF) << 8) | (e >> 6);
-            o[4] = ((e & 0x3F) << 10) | (f >> 4);
-            o[5] = ((f & 0xF) << 12) | (g >> 2);
-            o[6] = ((g & 0x3) << 14) | h;
-        }
+        if (!mlpe_setup_geometry(gw, gh, 0, step, gh)) return 0;
+        mlpe.valid_h = (mlps_shown_rows(h) / (2 * step)) & ~1;
+        mlpe.valid_w = MAX((w - 48) / 2, 64) & ~1;
     }
+    int rows = MIN(mlpe.valid_h + MLPS_MARGIN + 2, mlpe.in_h - 1);
+    int blocks = MIN((mlpe.valid_w + 48 + 7) / 8, mlpe.in_w / 8);
+    mlpl_fill_half(CACHEABLE(mlpe.in) + mlpe.in_pitch, mlpe.in_pitch, rows, blocks, CACHEABLE(frame), bpp, w, h, step, lut);
     sync_caches();
     return 1;
 }
@@ -540,35 +493,30 @@ static int mlpe_run_job(void)
     return done;
 }
 
-/* MLP5d: hardware gain for reduced white level clips, checked on the clip's first frame.
- * Candidates, both tables the develop job loads every time (configure FF42CBA4):
- *   1: PPR table -> C0F08D1C (lens shading gain, 16-bit entries, 512 = 1.0), photo table x gain
- *   2: PPR table, flat 512 x gain
- *   3: obinteg table -> C0F0E000: the four channel gains at words 21/25/29/33 (0x400 = 1.0)
- * A candidate is used only if its picture matches the exact CPU (level LUT) result. */
+/* MLP5d: hardware gain for reduced white level clips, checked on the clip's first frame, in two of the
+ * tables the develop job loads every time (configure FF42CBA4):
+ *   PPR table -> C0F08D1C (lens shading gain, 16-bit entries, 512 = 1.0), the photo's table x gain
+ *   obinteg table -> C0F0E000: the four channel gains at words 21/25/29/33 (0x400 = 1.0)
+ * A split of the gain (mlpl_split) is used only if its picture matches the exact one. */
 static void mlpe_set_tables(int method, int gain_x1000)
 {
     if (mlpe_gain_tables == method && (method == 0 || mlpe_gain_tables_g == gain_x1000)) return;
     mlpe_gain_tables_g = gain_x1000;
     memcpy(mlpe_ppr, mlp3_tab_ppr, sizeof(mlpe_ppr));
     memcpy(mlpe_obi, mlp3_tab_obinteg, sizeof(mlpe_obi));
-    if (method == 1 || method == 2)
+    int shading, wb;
+    if (mlpl_split(method, gain_x1000, &shading, &wb))
     {
         for (int i = 0; i < 128; i++)
         {
-            uint32_t lo = method == 1 ? (mlpe_ppr[i] & 0xFFFF) : 512;
-            uint32_t hi = method == 1 ? (mlpe_ppr[i] >> 16) : 512;
-            lo = MIN(lo * gain_x1000 / 1000, 0xFFFF);
-            hi = MIN(hi * gain_x1000 / 1000, 0xFFFF);
+            uint32_t lo = MIN((mlpe_ppr[i] & 0xFFFF) * shading / 1000, 0xFFFF);
+            uint32_t hi = MIN((mlpe_ppr[i] >> 16) * shading / 1000, 0xFFFF);
             mlpe_ppr[i] = lo | (hi << 16);
         }
-    }
-    else if (method == 3)
-    {
         static const int idx[4] = { 21, 25, 29, 33 };
         for (int i = 0; i < 4; i++)
         {
-            mlpe_obi[idx[i]] = MIN(mlpe_obi[idx[i]] * gain_x1000 / 1000, 0xFFFF);
+            mlpe_obi[idx[i]] = MIN(mlpe_obi[idx[i]] * wb / 1000, 0xFFFF);
         }
     }
     mlpe.args[MLPE_A_PPR]     = (uint32_t) mlpe_ppr;
@@ -577,81 +525,112 @@ static void mlpe_set_tables(int method, int gain_x1000)
     sync_caches();
 }
 
-/* mean luma of the visible output (Y = odd bytes), sparse */
-static int mlpe_mean_y(int w, int h)
+static int mlpe_gain_x1000(int black14, int white14)
 {
-    const uint8_t *o = (const uint8_t *) UNCACHEABLE(mlpe.out);
-    w = MIN(w, mlpe.out_w); h = MIN(h, mlpe.out_h);
-    uint32_t sum = 0, n = 0;
-    for (int y = 8; y < h - 8; y += 8)
-        for (int x = 8; x < w - 8; x += 16)
-        {
-            sum += o[y * mlpe.out_pitch + 2 * x + 1];
-            n++;
-        }
-    return n ? (int)(sum / n) : 0;
+    return (MLPE_REF_WHITE - black14) * 1000 / (white14 - black14);
 }
 
-/* returns 1 if mlpe.out holds the (exact) picture of this 16-bit frame */
-static int mlpe_check_gain(const void *frame, int w, int h, int black14, int white14, const uint16_t *lut)
+static void mlpe_measure(struct mlpl_cells *c)
 {
-    int g = (MLPE_REF_WHITE - black14) * 1000 / (white14 - black14);
-    if (!mlpe_setup_geometry(w, h, 0, 1, h)) return 0;
-    mlpe.dec = 1;
-    mlpe.shown_rows = 0;
+    mlpl_measure(c, (const uint8_t *) UNCACHEABLE(mlpe.out), mlpe.out_pitch, mlpe.valid_w, mlpe.valid_h);
+}
 
-    /* candidates on the uncorrected frame */
-    if (!mlpe_fill_input(frame, w, h, 16, NULL)) return 0;
-    mlpe_set_tables(0, 1000);
-    mlpe_gain_y[4] = mlpe_run_job() ? mlpe_mean_y(w, h) : -1;
-    int ok[4] = { 0 };
-    for (int m = 1; m <= 3; m++)
+/* which way to split the gain is right?  Once per clip levels; the CPU works on small copies of this frame */
+static void mlpe_check_gain(const void *frame, int w, int h, int bpp, int black14, int white14)
+{
+    int g = mlpe_gain_x1000(black14, white14);
+    int guess = mlpe_gain_method;
+
+    /* until something better is known: what worked for other levels, or an even split */
+    int shading, wb;
+    if (!mlpl_split(guess, g, &shading, &wb)) guess = g >= 4000 ? 4 : g >= 3000 ? 3 : 1;
+    mlpe_gain_method = guess;
+    mlpe_gain_state = 2;
+    mlpe_gain_wait = mlpe_gain_wait_next;
+    mlpe_gain_wait_next = MIN(mlpe_gain_wait_next * 2, 256);
+
+    struct mlpl_cells *c = malloc(2 * sizeof(struct mlpl_cells));      /* [0] exact, [1] this try */
+    uint16_t *lut = malloc(16384 * 2);
+    if (!c || !lut) goto done;
+    for (int v = 0; v < 16384; v++)
     {
+        lut[v] = COERCE(black14 + (v - black14) * (MLPE_REF_WHITE - black14) / (white14 - black14), 0, 16383);
+    }
+
+    /* the exact picture: levels on the CPU, default tables */
+    sync_caches();      /* the frame came by DMA */
+    mlpe_set_tables(0, 1000);
+    if (!mlpe_small_input(frame, w, h, bpp, lut, 1) || !mlpe_run_job()) goto done;
+    mlpe_measure(&c[0]);
+
+    /* without any gain: does it matter on this frame? */
+    mlpe_small_input(frame, w, h, bpp, NULL, 0);
+    if (!mlpe_run_job()) goto done;
+    mlpe_measure(&c[1]);
+    int plain = mlpl_difference(&c[0], &c[1]);
+    if (!mlpl_can_tell(plain)) goto done;       /* too dark (lens cap, night) */
+
+    int best = plain;
+    for (int m = 1; m <= MLPL_METHODS; m++)
+    {
+        if (!mlpl_split(m, g, &shading, &wb)) continue;
         mlpe_set_tables(m, g);
-        ok[m] = mlpe_run_job();
-        mlpe_gain_y[m] = ok[m] ? mlpe_mean_y(w, h) : -1;
-    }
-
-    /* reference: exact levels on the CPU, default tables; stays in mlpe.out */
-    mlpe_set_tables(0, 1000);
-    if (!mlpe_fill_input(frame, w, h, 16, lut)) return 0;
-    if (!mlpe_run_job()) return 0;
-    int ref = mlpe_gain_y[0] = mlpe_mean_y(w, h);
-
-    /* too dark to tell (lens cap, night): check again on a later frame (5 tries) */
-    static int tries = 0;
-    static int tries_key = -1;
-    if (tries_key != white14) { tries_key = white14; tries = 0; }
-    if (ref < 40 || mlpe_gain_y[4] < 0)
-    {
-        if (++tries >= 5) mlpe_gain_state = -1;
-        return 1;
-    }
-
-    int tol = MAX(4, ref / 16);
-    mlpe_gain_state = -1;
-    for (int m = 1; m <= 3; m++)
-    {
-        if (ok[m] && ABS(mlpe_gain_y[m] - ref) <= tol && ABS(mlpe_gain_y[4] - ref) > tol)
+        if (!mlpe_run_job()) continue;
+        mlpe_measure(&c[1]);
+        int diff = mlpl_difference(&c[0], &c[1]);
+        if (diff < best)
         {
-            mlpe_gain_state = 1;
+            best = diff;
             mlpe_gain_method = m;
-            break;
+            mlpe_gain_state = 1;        /* the closest one is used, even if it is not exact */
         }
+        if (mlpl_same(diff, plain, c[0].mean)) break;
     }
-    return 1;
+    if (mlpe_gain_state == 1)
+    {
+        int i = mlpe_gain_known_n++ % COUNT(mlpe_gain_known);
+        mlpe_gain_known[i].black = black14;
+        mlpe_gain_known[i].white = white14;
+        mlpe_gain_known[i].method = mlpe_gain_method;
+    }
+done:
+    if (c) free(c);
+    if (lut) free(lut);
 }
 
-/* reader side: 1 if this clip's levels can be corrected on the engine (decode to 14-bit then) */
-static int mlpe_hw_gain_ready(int black14, int white14)
+/* after a job: what not to try again if it failed; returns ok */
+static int mlpe_job_done(int ok, int direct, int step)
 {
-    return mlpe.ok > 0 && mlpe_gain_state == 1 && black14 == mlpe_gain_black && white14 == mlpe_gain_white;
+    if (!ok)
+    {
+        if (step > 1)
+        {
+            /* the row step does not work: every row again */
+            mlpe.bad_step = 1;
+        }
+        else if (direct && direct != 14)
+        {
+            /* this in-place mode does not work: use the copy path for this bit depth from now on */
+            mlpe.bad_direct |= 1 << direct;
+            mlpe_free_geometry();
+        }
+        else if (++mlpe_timeouts >= 3)
+        {
+            /* three in a row: give up for this clip (tried again on the next one) */
+            mlpe_disable();
+        }
+    }
+    else
+    {
+        mlpe_timeouts = 0;
+    }
+    return ok;
 }
 
 /* develop one frame into mlpe.out; returns 1 on success
- * step > 1: every step-th row is enough (only where the frame is read in place, and only with
- * room around the frame: MLPS_HEAD_ROWS, MLPS_TAIL_ROWS) */
-static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int white, int step)
+ * lines: screen lines the picture gets while playing (fewer rows may do then), 0: paused, best quality;
+ * room: there is memory around the frame (MLPS_HEAD_ROWS, MLPS_TAIL_ROWS) */
+static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int white, int lines, int room)
 {
     if (!mlpe_init()) return 0;
     if (bpp != 10 && bpp != 12 && bpp != 14 && bpp != 16) return 0;
@@ -660,37 +639,37 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
     int black14 = bpp == 16 ? black >> 2 : bpp == 12 ? black << 2 : bpp == 10 ? black << 4 : black;
     int white14 = bpp == 16 ? white >> 2 : bpp == 12 ? white << 2 : bpp == 10 ? white << 4 : white;
     int needs_gain = mlpe_needs_gain(black14, white14);
-    mlpe.gain_x100 = needs_gain ? (MLPE_REF_WHITE - black14) * 100 / (white14 - black14) : 100;
     if (needs_gain && (black14 != mlpe_gain_black || white14 != mlpe_gain_white))
     {
         /* new levels: check the hardware gain again */
-        mlpe_gain_state = 0; mlpe_gain_method = 0;
+        mlpe_gain_state = 0;
         mlpe_gain_black = black14; mlpe_gain_white = white14;
-    }
-    /* MLP5d: hardware gain (tables) when it was verified for these levels */
-    int hw_gain = needs_gain && mlpe_gain_state == 1;
-    mlpe_set_tables(hw_gain ? mlpe_gain_method : 0, mlpe.gain_x100 * 10);
-    if (needs_gain && bpp == 16 && mlpe_gain_state == 0)
-    {
-        const uint16_t *l = mlpe_get_lut(black14, white14);
-        if (l && w <= 4096 && h <= 3000)
+        mlpe_gain_wait = 0; mlpe_gain_wait_next = 1;
+        for (int i = 0; i < COUNT(mlpe_gain_known); i++)
         {
-            int ok = mlpe_check_gain(frame, w, h, black14, white14, l);
-            if (ok) return 1;
+            if (mlpe_gain_known[i].method && mlpe_gain_known[i].black == black14 && mlpe_gain_known[i].white == white14)
+            {
+                mlpe_gain_state = 1;
+                mlpe_gain_method = mlpe_gain_known[i].method;
+            }
         }
     }
-    const uint16_t *lut = (bpp == 16 && !hw_gain) ? mlpe_get_lut(black14, white14) : NULL;
-    /* MLP4g: every bit depth in place (no CPU copy), unless it needs the level LUT
-     * or its in-place mode failed before; then the padded 14-bit copy (12/16 only) */
-    int direct = (!lut && !(mlpe.bad_direct & (1 << bpp))) ? bpp : 0;
-    if (hw_gain && bpp == 16) direct = 0;    /* the few 16-bit frames before the reader switches to 14-bit */
+    /* MLP5d: the gain is made by the engine, with the split that was found on the first frame.  If that
+     * one was too dark to tell, others are looked at when paused, never while playing. */
+    if (needs_gain && bpp != 10 && bpp != 12 && w <= 4096 && h <= 3000)
+    {
+        if (mlpe_gain_state == 2 && lines == 0 && mlpe_gain_wait > 0) mlpe_gain_wait--;
+        else if (mlpe_gain_state == 0 || (mlpe_gain_state == 2 && lines == 0))
+            mlpe_check_gain(frame, w, h, bpp, black14, white14);
+    }
+    mlpe_set_tables(needs_gain && mlpe_gain_state ? mlpe_gain_method : 0, needs_gain ? mlpe_gain_x1000(black14, white14) : 1000);
+
+    /* MLP4g: every bit depth in place (no CPU copy), unless its in-place mode failed before;
+     * then the padded 14-bit copy (12/16 only) */
+    int direct = !(mlpe.bad_direct & (1 << bpp)) ? bpp : 0;
     if (!direct && bpp == 10) return 0;
 
-    /* MLP5c: level LUT on 16-bit frames: half size picture (see mlpe_fill_input_dec2) */
-    int dec = (lut && bpp == 16 && (((uintptr_t) frame) & 3) == 0 && w >= 256 && h >= 128) ? 2 : 1;
-    int gw = dec == 2 ? (w / 2) & ~7 : w;
-    int gh = dec == 2 ? (h / 2) & ~1 : h;
-    if (!direct || mlpe.bad_step) step = 1;
+    int step = direct && room && !mlpe.bad_step ? mlps_step(w, h, lines) : 1;
     if (step > 1)
     {
         int need = 4 * (w * bpp / 8);
@@ -698,9 +677,9 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
         if (!mlpe.edge) { mlpe.edge = malloc(need); mlpe.edge_size = need; }
         if (!mlpe.edge) step = 1;
     }
-    if (step > 1) gh = (h / step) & ~1;
-    if (!mlpe_setup_geometry(gw, gh, direct, step, dec == 2 ? gh : h)) return 0;
-    mlpe.dec = dec;
+    int gw = w, gh = step > 1 ? (h / step) & ~1 : h;
+    if (!mlpe_setup_geometry(gw, gh, direct, step, h)) return 0;
+    mlpe.dec = 1;
 
     if (direct)
     {
@@ -717,11 +696,7 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
         }
         mlpe.args[MLPE_A_RD1_OFF]  = row + ((row & 3) ? bpp : 0);   /* + 8 px keeps 4-byte alignment */
     }
-    else if (dec == 2)
-    {
-        mlpe_fill_input_dec2(frame, gw, gh, w, lut);
-    }
-    else if (!mlpe_fill_input(frame, w, h, bpp, lut))
+    else if (!mlpe_fill_input(frame, w, h, bpp))
     {
         return 0;
     }
@@ -748,31 +723,7 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
         }
     }
 
-    int ok = mlpe_run_job();
-    if (!ok)
-    {
-        if (step > 1)
-        {
-            /* the row step does not work: every row again */
-            mlpe.bad_step = 1;
-        }
-        else if (direct && direct != 14)
-        {
-            /* this in-place mode does not work: use the copy path for this bit depth from now on */
-            mlpe.bad_direct |= 1 << direct;
-            mlpe_free_geometry();
-        }
-        else if (++mlpe_timeouts >= 3)
-        {
-            /* three in a row: give up for this clip (tried again on the next one) */
-            mlpe_disable();
-        }
-    }
-    else
-    {
-        mlpe_timeouts = 0;
-    }
-    return ok;
+    return mlpe_job_done(mlpe_run_job(), direct, step);
 }
 
 #endif
