@@ -307,3 +307,17 @@ bits per pixel; `task` if the decoder has its own task; frame buffers.  `row/3` 
 and its wait for the hardware; `scale` resizer; `flip` waiting for the display; `all` the whole frame in the
 render task.  `err`: hardware busy, lock not free, job timeout, no memory, resizer refused, frames drawn by
 the CPU.
+
+Third line: card accesses other than frame data (time, how many per frame shown), waiting for a compressed
+buffer, card reads for the sound, and frames skipped to keep up with it.
+
+### Reading (mlp_index.h)
+
+First timings on the camera, 1736x2214 14-bit lossless with sound: 4.8 fps, while read 44, decode 50 and
+render 57 ms explain less than that if they overlap.  Not counted were the small reads: one for every
+frame header and one for every sound block, which the reader does not use.  Now sound blocks are passed
+over by the index, and a compressed frame is read with its header in one access from a sector boundary; the
+index gives the length.  The two compressed buffers have the size of the clip's largest frame, and large
+frames for the engine 14 bits per pixel, which should leave room for the third frame buffer.  If the engine
+then has no room for the full picture on pause, the next frame's buffer is given up until playback goes on;
+if it has none while playing, the third buffer goes.

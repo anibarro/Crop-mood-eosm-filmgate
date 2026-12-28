@@ -11,6 +11,12 @@
 #include "../modules/mlv_play/mlp_skip.h"
 #include "../modules/mlv_play/mlp_level.h"
 
+/* as in modules/mlv_rec/mlv.h */
+typedef struct { uint16_t fileNumber; uint8_t empty, frameType; uint64_t frameOffset; } mlv_xref_t;
+#define MLV_FRAME_VIDF 1
+#define MLV_FRAME_AUDF 2
+#include "../modules/mlv_play/mlp_index.h"
+
 /* core layout, copied from src/raw.h for the cross-check */
 struct raw_pixblock
 {
@@ -374,10 +380,50 @@ static void test_level(void)
     printf("lowered white level ok if no message above\n");
 }
 
+/* block sizes from the index: two files, sound blocks written later than their time, unused gaps */
+static int test_index(void)
+{
+    enum { N = 900 };
+    static mlv_xref_t x[N];
+    static uint32_t size[N];
+    uint64_t end[2] = { 3000000000ull, 0 };         /* passes 32 bits */
+    int bad = 0;
+    uint32_t largest = 0;
+    srand(5);
+    for (int i = 0; i < N; i++)
+    {
+        int f = i >= 500;
+        if (i == 500) end[1] = end[0] - 20001280;    /* same positions in both files */
+        x[i].fileNumber = f;
+        x[i].frameType = i % 5 == 4 ? MLV_FRAME_AUDF : MLV_FRAME_VIDF;
+        x[i].frameOffset = end[f];
+        size[i] = x[i].frameType == MLV_FRAME_AUDF ? 8192 : 512 * (6000 + rand() % 2500);
+        end[f] += size[i];
+        if (x[i].frameType == MLV_FRAME_VIDF && size[i] > largest) largest = size[i];
+    }
+    /* sorted by time: the sound comes some places earlier */
+    for (int i = 0; i < N; i++)
+        if (x[i].frameType == MLV_FRAME_AUDF)
+            for (int k = i; k > i - 4; k--)
+            {
+                mlv_xref_t t = x[k]; x[k] = x[k - 1]; x[k - 1] = t;
+                uint32_t z = size[k]; size[k] = size[k - 1]; size[k - 1] = z;
+            }
+    for (int i = 0; i < N; i++)
+        if (mlpx_room(x, N, i, end[x[i].fileNumber]) != size[i]) bad++;
+    if (mlpx_largest(x, N, end, 2, 7000000) != largest) bad++;
+    if (mlpx_largest(x, N, end, 2, largest - 1) != largest - 1) bad++;
+    if (mlpx_largest(x, N, end, 1, 7000000) != 7000000) bad++;       /* unknown file: no promise */
+    if (mlpx_room(x, N, N - 1, x[N - 1].frameOffset) != 0) bad++;    /* nothing after it */
+    printf("block sizes from the index: %d wrong\n", bad);
+    return bad;
+}
+
 int main(void)
 {
     test_step();
     test_level();
+    fails += test_index();
     test_yuv();
     int sizes[][2] = { {1736, 16}, {1280, 12}, {2520, 10}, {64, 6} };
     int bpps[] = { 10, 12, 14, 16 };

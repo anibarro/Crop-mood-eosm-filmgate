@@ -6,14 +6,14 @@
 #ifndef _mlp_stat_h_
 #define _mlp_stat_h_
 
-enum { MLPT_READ, MLPT_DECODE, MLPT_DECLOCK, MLPT_FREE, MLPT_LOCK, MLPT_DEVELOP, MLPT_SCALE, MLPT_FLIP, MLPT_FRAME, MLPT_N };
+enum { MLPT_READ, MLPT_DECODE, MLPT_DECLOCK, MLPT_FREE, MLPT_LOCK, MLPT_DEVELOP, MLPT_SCALE, MLPT_FLIP, MLPT_FRAME, MLPT_SMALL, MLPT_SLOT, MLPT_SOUND, MLPT_N };
 enum { MLPX_BUSY, MLPX_LOCK, MLPX_TIMEOUT, MLPX_MEMORY, MLPX_SCALE, MLPX_CPU, MLPX_N };
 
 static struct
 {
     uint32_t us[MLPT_N], n[MLPT_N];
     uint32_t err[MLPX_N];
-    uint32_t first_ms, last_ms, frames;
+    uint32_t first_ms, last_ms, frames, skipped;
     int step, async, bufs, bpp;
 } mlpt;
 
@@ -57,7 +57,10 @@ static void mlpt_frame(int playing, int step, int bpp)
 
 #define MLPT_F(w) mlpt_avg(w) / 10, mlpt_avg(w) % 10
 
-static void mlpt_text(char *a, char *b, int len)
+/* tenths: how often per frame shown */
+static int mlpt_per(uint32_t n) { return mlpt.frames ? (int)(n * 10 / mlpt.frames) : 0; }
+
+static void mlpt_text(char *a, char *b, char *c, int len)
 {
     uint32_t ms = mlpt.last_ms - mlpt.first_ms;
     int fps10 = ms ? (int)(mlpt.frames * 10000 / ms) : 0;
@@ -67,6 +70,10 @@ static void mlpt_text(char *a, char *b, int len)
     snprintf(b, len, "row/%d  eng %d.%d (lock %d.%d)  scale %d.%d  flip %d.%d  all %d.%d  err %d %d %d %d %d %d",
              mlpt.step, MLPT_F(MLPT_DEVELOP), MLPT_F(MLPT_LOCK), MLPT_F(MLPT_SCALE), MLPT_F(MLPT_FLIP), MLPT_F(MLPT_FRAME),
              mlpt.err[0], mlpt.err[1], mlpt.err[2], mlpt.err[3], mlpt.err[4], mlpt.err[5]);
+    int small = mlpt_per(mlpt.n[MLPT_SMALL]), sound = mlpt_per(mlpt.n[MLPT_SOUND]), skipped = mlpt_per(mlpt.skipped);
+    snprintf(c, len, "small reads %d.%d x%d.%d  slot %d.%d  sound %d.%d x%d.%d  skipped x%d.%d",
+             MLPT_F(MLPT_SMALL), small / 10, small % 10, MLPT_F(MLPT_SLOT),
+             MLPT_F(MLPT_SOUND), sound / 10, sound % 10, skipped / 10, skipped % 10);
 }
 
 #endif

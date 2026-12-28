@@ -435,6 +435,7 @@ static int mlpe_small_input(const void *frame, int w, int h, int bpp, const uint
 }
 
 /* one develop job; returns 1 when Write1 completed */
+static int mlpe_short = 0;               /* the last picture had no memory for all its rows */
 static int mlpe_job_fast = 0;            /* a short job: wait for it without sleeping */
 static int mlpe_job_error = 0;           /* 1: not started (hardware busy), 2: did not finish */
 
@@ -649,6 +650,7 @@ static int mlpe_job_done(int ok, int direct, int step)
  * room: there is memory around the frame (MLPS_HEAD_ROWS, MLPS_TAIL_ROWS) */
 static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int white, int lines, int room)
 {
+    mlpe_short = 0;
     if (!mlpe_init()) return 0;
     if (bpp != 10 && bpp != 12 && bpp != 14 && bpp != 16) return 0;
     if (w % 8) return 0;
@@ -691,6 +693,7 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
     {
         /* no memory for the whole picture (9 MB for 1736x2214): a third of the rows needs a third */
         step = MLPS_STEP;
+        mlpe_short = 1;
     }
     if (step > 1)
     {
@@ -703,6 +706,7 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
     if (!mlpe_setup_geometry(gw, gh, direct, step))
     {
         mlpt_fail(MLPX_MEMORY);
+        mlpe_short = 1;
         return 0;
     }
     mlpe_job_fast = gw * gh < 1600000;
