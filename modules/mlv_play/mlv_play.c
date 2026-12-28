@@ -1646,7 +1646,6 @@ static int mlpe_blit_dual(uint8_t *src, int src_pitch, int sw, int sh, uint8_t *
             noise[k] = mlps_line_noise((const uint8_t *) UNCACHEABLE(mlp_mid), mid_pitch, dw, rows);
         }
         int k = noise[1] < noise[0];
-        mlpt_lines[0] = noise[0]; mlpt_lines[1] = noise[1];
         mlp_dual_half = noise[k] <= 40 ? 1 + k : 0;
     }
 
@@ -1654,7 +1653,6 @@ static int mlpe_blit_dual(uint8_t *src, int src_pitch, int sw, int sh, uint8_t *
     int first = n == 2 ? mlp_dual_half - 1 : 0;
     int rows = ((sh - first) / n) & ~1;
     if (rows < 16) return 0;
-    mlpt_combine = n;
     return mlpr_resize(src + first * src_pitch, src_pitch / 2, sw, rows * n, mlp_mid, dw, dw, rows)
         && mlpr_resize(mlp_mid, dw, dw, rows, dst, dst_pitch / 2, dw, dh);
 }
@@ -1747,17 +1745,14 @@ static int mlpe_blit_hw(frame_buf_t *buffer, struct vram_info *vram, int y1, int
 
     uint8_t *src = (uint8_t *) mlpe.out + sy0 * mlpe.out_pitch + sx0 * 2;
     uint8_t *dst = base + dy0 * pitch + dx0 * 2;
-    uint32_t t = mlpt_now();
     int scaled = 0;
     if ((mlp_dual == 1 || buffer->messages.dual_iso) && !mlv_play_zoom)
     {
         scaled = mlpe_blit_dual(src, mlpe.out_pitch, sx1 - sx0, sy1 - sy0, dst, pitch, dx1 - dx0, dy1 - dy0);
     }
     if (!scaled) scaled = mlpr_resize(src, mlpe.out_pitch / 2, sx1 - sx0, sy1 - sy0, dst, pitch / 2, dx1 - dx0, dy1 - dy0);
-    mlpt_add(MLPT_SCALE, t);
     if (!scaled)
     {
-        mlpt_fail(MLPX_SCALE);
         return 0;
     }
     if (dbuf) mlpd_flip();
@@ -1893,10 +1888,8 @@ static int mlv_play_render_frame(frame_buf_t *buffer, frame_buf_t *release)
                 int bits16 = buffer->bitDepth == 16 ? 2 : 0;
                 sync_caches();      /* the frame came by DMA */
                 int d = mlps_dual_iso(CACHEABLE(buffer->frameBufferAligned), buffer->bitDepth, buffer->xRes, buffer->yRes,
-                                      buffer->blackLevel >> bits16, (buffer->whiteLevel - buffer->blackLevel) >> bits16, mlpt_votes);
+                                      buffer->blackLevel >> bits16, (buffer->whiteLevel - buffer->blackLevel) >> bits16);
                 mlp_dual = d < 0 ? -2 : d;
-                mlpt_dual[0] = mlp_dual;
-                mlpt_dual[1] = buffer->messages.dual_iso;
                 dual_t = get_ms_clock();
             }
             if (mlpe_develop(buffer->frameBufferAligned, buffer->xRes, buffer->yRes, buffer->bitDepth, buffer->blackLevel, buffer->whiteLevel, mlv_play_lines(buffer), buffer->edgeRoom != 0))
@@ -1913,7 +1906,6 @@ static int mlv_play_render_frame(frame_buf_t *buffer, frame_buf_t *release)
 
         if (!engine_done && !released)
         {
-            mlpt_fail(MLPX_CPU);
             mlpd_stop();
             if (!mlp_render(buffer))
             {
@@ -1971,10 +1963,8 @@ static void mlp_draw_info(const screen_msg_t *m)
     int video_width = COERCE(MAX(bmp_string_width(FONT_MED, m->resolution_fps),
                                  bmp_string_width(FONT_MED, m->depth_codec)), 220, 334);
     int lens_width = width - video_width - 18;
-    int stat_y = meta_y + 2 * meta_step + 2;
     int dual = m->dual_iso || mlp_dual == 1;
-    int ph = stat_y + 48;
-    if (mlpu_info_shown > ph) bmp_fill(COLOR_EMPTY, 0, ph, 720, mlpu_info_shown - ph);
+    int ph = meta_y + 2 * meta_step + 7;
     mlpu_card(MLPU_SURFACE, 12, 5, 696, ph - 5);
     mlpu_card(MLPU_ACCENT, 24, 15, 70, 24);
     bmp_printf(FONT(FONT_SMALL, COLOR_BLACK, MLPU_ACCENT) | FONT_ALIGN_CENTER, 59, 21, "PAUSED");
@@ -1993,14 +1983,6 @@ static void mlp_draw_info(const screen_msg_t *m)
     mlpu_print_clipped(video_font, left, meta_y + meta_step, video_width, m->depth_codec);
     mlpu_print_clipped(lens_font, right, meta_y, lens_width, m->lens_model);
     mlpu_print_clipped(lens_font, right, meta_y + meta_step, lens_width, m->lens_capture);
-    if (mlpt.frames)
-    {
-        char a[100], b[100], c[100];
-        mlpt_text(a, b, c, sizeof(a));
-        mlpu_print_clipped(FONT(FONT_SMALL, MLPU_MUTED, MLPU_SURFACE), left, stat_y + 28, width, c);
-        mlpu_print_clipped(FONT(FONT_SMALL, MLPU_MUTED, MLPU_SURFACE), left, stat_y, width, a);
-        mlpu_print_clipped(FONT(FONT_SMALL, MLPU_MUTED, MLPU_SURFACE), left, stat_y + 14, width, b);
-    }
     mlpu_info_shown = ph;
 }
 
@@ -2017,7 +1999,7 @@ static void mlp_clear_info(void)
 static int mlv_play_overlay_covered(void)
 {
     int hits = 0;
-    for (int y = 160; y <= 320; y += 20)     /* the info panel ends above */
+    for (int y = 120; y <= 320; y += 20)
         for (int x = 40; x < 620; x += 40)
             if (bmp_getpixel(x, y) != COLOR_EMPTY) hits++;
     for (int y = 212; y <= 268; y += 4)
@@ -2143,8 +2125,7 @@ static void mlv_play_render_task(uint32_t priv)
             if (buffer_paused) msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer_paused);
             buffer_paused = buffer;
             paused_shown = NULL;
-            mlpt_frame(0, 0, 0);
-            mlpu_info_gen++;        /* new timings in the panel */
+            mlpu_info_gen++;        /* draw the panel again */
             continue;
         }
         else if(buffer_paused)
@@ -2163,12 +2144,9 @@ static void mlv_play_render_task(uint32_t priv)
             break;
         }
 
-        uint32_t t = mlpt_now();
         mlpe_short = 0;
         shown = *buffer;
         int released = mlv_play_render_frame(&shown, buffer);
-        mlpt_add(MLPT_FRAME, t);
-        mlpt_frame(1, mlpe.step, shown.bitDepth);
         mlpu_publish(&shown);
         mlv_play_uncover();
 
@@ -2472,11 +2450,9 @@ static void mlp_dec_task(void *unused)
         job = mlp_dec_jobs[msg - 1];   /* copy: the reader refills the slot once it is given back */
         struct mlp_dec_job *j = &job;
         frame_buf_t *buffer = j->buffer;
-        uint32_t t = mlpt_now();
         if (!buffer)
         {
             buffer = mlp_dec_get_buffer(j);
-            mlpt_add(MLPT_FREE, t);
             if (!buffer)
             {
                 give_semaphore(mlp_dec_slot_sem[j->slot]);
@@ -2485,14 +2461,10 @@ static void mlp_dec_task(void *unused)
         }
 
         /* MLP5b: not while the engine job runs (shared C0F37xxx block) */
-        t = mlpt_now();
         int hw_locked = mlp_hw_sem && take_semaphore(mlp_hw_sem, 1000) == 0;
-        mlpt_add(MLPT_DECLOCK, t);
-        t = mlpt_now();
         mlp_dec_in_hw = 1;
         lossless_decompress_raw(j->suite, buffer->frameBufferAligned, j->xres, j->yres, j->out_bpp);
         mlp_dec_in_hw = 0;
-        mlpt_add(MLPT_DECODE, t);
         if (hw_locked) give_semaphore(mlp_hw_sem);
         give_semaphore(mlp_dec_slot_sem[j->slot]);
 
@@ -2706,7 +2678,6 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 {
                     uint32_t temp = 0;
                     msg_queue_receive(mlv_play_queue_fps, &temp, 50);
-                    if (mlpt_on) mlpt.skipped++;
 
                     block_xref_pos++;
                     continue;
@@ -2749,7 +2720,6 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             if (whole <= MLP_FRAME_HEAD || whole - MLP_FRAME_HEAD > mlp_comp_size) whole = 0;
         }
 
-        uint32_t t_small = mlpt_now();
         if (!whole) FIO_SeekSkipFile(in_file, position, SEEK_SET);
         if (whole)
         {
@@ -2780,7 +2750,6 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
         {
             FIO_SeekSkipFile(in_file, position, SEEK_SET);
         }
-        if (!whole) mlpt_add(MLPT_SMALL, t_small);
         
         /* special case: if first block read, reset frame count as all MLVI blocks frame count will get accumulated */
         if(block_xref_pos == 0)
@@ -2913,14 +2882,12 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             if (late)
             {
                 int got = 0, stuck = 0;
-                uint32_t t_slot = mlpt_now();
                 while (!(got = !take_semaphore(mlp_dec_slot_sem[mlp_slot], 100)) && !mlv_play_should_stop()
                        && !mlv_play_seek_frame && !mlv_play_seek_req && !mlp_dec_nomem)
                 {
                     stuck = mlp_dec_in_hw ? stuck + 1 : 0;
                     if (stuck >= 30) break;
                 }
-                mlpt_add(MLPT_SLOT, t_slot);
                 if (stuck >= 30)
                 {
                     /* MLP6b: the decoder stopped working: end this clip, decode in the reader from now on */
@@ -2945,11 +2912,8 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
 
             /* now get a buffer from the queue */
             int mlp_got = late;
-            uint32_t t_free = mlpt_now();
             while (!mlp_got && !(mlp_got = !msg_queue_receive(mlv_play_queue_empty, &buffer, 100)) && !mlv_play_should_stop()
                    && !mlv_play_seek_frame && !mlv_play_seek_req);
-
-            if (!late) mlpt_add(MLPT_FREE, t_free);
 
             /* MLP9d: paused (all buffers held): a seek must not wait for a free buffer */
             if (!mlp_got && !mlv_play_should_stop())
@@ -3092,14 +3056,12 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 {
                     /* wait until the decoder is done with this slot's previous frame */
                     int waited = 0;
-                    uint32_t t_slot = mlpt_now();
                     int got = late;
                     while (!got && !(got = !take_semaphore(mlp_dec_slot_sem[mlp_slot], 100)) && !mlv_play_should_stop()
                            && !mlv_play_seek_frame && !mlv_play_seek_req && !mlp_dec_nomem && waited < 30)
                     {
                         waited = mlp_dec_in_hw ? waited + 1 : 0;
                     }
-                    if (!late) mlpt_add(MLPT_SLOT, t_slot);
                     if (waited >= 30)
                     {
                         /* MLP6b: the decoder stopped working: end this clip, decode in the reader from now on */
@@ -3149,11 +3111,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             else FIO_SeekSkipFile(in_file, position + sizeof(mlv_vidf_hdr_t) + vidf_block.frameSpace, SEEK_SET);
 
             /* finally read the raw data */
-            uint32_t t_read = mlpt_now();
             int32_t got_size = FIO_ReadFile(in_file, read_buffer, read_size);
-            mlpt_add(MLPT_READ, t_read);
-            mlpt.async = mlp_async;
-            mlpt.bufs = mlv_play_frame_bufs;
             if(got_size != (int32_t)read_size)
             {
                 if (mlp_async && (main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)) give_semaphore(mlp_dec_slot_sem[mlp_slot]);
@@ -3216,16 +3174,12 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 else
                 {
                 /* MLP5b: not while the engine job runs (shared C0F37xxx block) */
-                uint32_t td = mlpt_now();
                 int hw_locked = mlp_hw_sem && take_semaphore(mlp_hw_sem, 1000) == 0;
-                mlpt_add(MLPT_DECLOCK, td);
-                td = mlpt_now();
                 int r = lossless_decompress_raw(
                     mlv_play_decomp_suite, buffer->frameBufferAligned,
                     rawi_block.xRes, rawi_block.yRes, 
                     output_bpp
                 );
-                mlpt_add(MLPT_DECODE, td);
                 if (hw_locked) give_semaphore(mlp_hw_sem);
 
                 if (r == -1)

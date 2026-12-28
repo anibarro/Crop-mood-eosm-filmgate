@@ -293,23 +293,9 @@ reads in place.  If the job times out with the step, it is not used again until 
 
 Replaces the level table of MLP4f/5c/5d.  These clips are decoded to 14 bits and developed in place like all
 others; the engine makes the gain (about 15x for 10-bit, 4x for 12-bit clips).  On the first frame of a clip
-with new levels, up to five ways to split it between the shading table (C0F08D1C) and the channel gains
-(C0F0E000) are compared with an exact picture (cell averages of brightness and colour).  The first that
+with new levels, two ways to make it from the shading table (C0F08D1C) and one stop in C0F0E0F8 are compared with an exact picture (cell averages of brightness and colour).  The first that
 matches is used, else the closest: playback never falls back to the CPU for this.  A frame too dark to tell
-gives a guess; the check is repeated on a later paused frame or the next clip.  The register widths are not
-known, so whether 15x can be reached exactly has to be seen on the camera.
-
-### Timings (mlp_stat.h)
-
-Shown under the clip details when paused: averages in ms over the last stretch of playback.
-`fps` shown; `read` card; `dec` decoder and its wait for the hardware; `wait` reader without a free buffer;
-bits per pixel; `task` if the decoder has its own task; frame buffers.  `row/3` every third row; `eng` develop
-and its wait for the hardware; `scale` resizer; `flip` waiting for the display; `all` the whole frame in the
-render task.  `err`: hardware busy, lock not free, job timeout, no memory, resizer refused, frames drawn by
-the CPU.
-
-Third line: card accesses other than frame data (time, how many per frame shown), waiting for a compressed
-buffer, card reads for the sound, and frames skipped to keep up with it.
+gives a guess; the check is repeated on a later paused frame or the next clip.
 
 ### Reading (mlp_index.h)
 
@@ -329,16 +315,14 @@ third does not fit, and the reader waited 44 ms per frame for one.  A frame buff
 until the picture was on the display.  Now the decoder takes it when it starts (`mlp_dec_get_buffer`), and the
 render task gives it back as soon as the engine has read it, before the scaling.  Two compressed and two frame
 buffers then keep the card and the decoder/engine busy at the same time; the limit is decode + develop
-(53 + 15 ms, one piece of hardware).  `wait` is now the decoder without a free buffer, `slot` the reader
-without a free compressed one: a high `slot` is normal, the decoder is the slower side.
+(53 + 15 ms, one piece of hardware).
 
 ### Dual ISO clips were green
 
 The gain check of clips with a lowered white level took cells 12 rows apart, all of the same exposure of a
 Dual ISO clip: too dark, or blown out.  Without a result it guessed white balance x4, and those gains can
 clip for red and blue first.  Now the cells come from both exposures, wrong colours count more than wrong
-brightness, and the guess is the shading table alone.  The third line of the timings shows `white`, `gain`
-split / 1 checked, 2 guessed, and `diff` without a gain and with splits 1..5.
+brightness, and the guess is the shading table alone.
 
 Large clips no longer ask for a third frame buffer: 14.3 fps with two, 14.4 with three.
 
@@ -347,7 +331,7 @@ Large clips no longer ask for a third frame buffer: 14.3 fps with two, 14.4 with
 On the camera none of the first splits was better than no gain for 10-bit clips (white 2900, 16.6x): the
 entries went over 4095, and seem to wrap.  Now they are limited.  Measured differences: 1509 without gain, 454
 shading up to its limit, 4300 with white balance 2x, 21 with one stop from C0F0E0F8 and the rest from the
-shading.  That one is tried first, the others only if it does not match.
+shading.  That one is used; only it and the shading alone are left in the code.
 Clipped areas are pink when the gain is too small, as they do not reach the level where all colours clip.
 The info panel shows the depth the clip was recorded with (from its white level), not the 14 bits of the container.
 
@@ -359,6 +343,4 @@ work per frame on the CPU.  Dual ISO is taken from the DISO block, read in file 
 before December 2026 its time is after the last frame), or seen in the first frame: rows two apart, as the
 pairs can start on an odd row.
 Zoomed in, the rows are shown as they are.
-Third diagnostic line: `dual P T (samples) /N lines A B`: P seen in the picture (1, 0, -2 cannot tell), T in the
-clip, N rows combined, A B what is left with two rows (from row 0, from row 1).
 Thumbnails average 4 rows per line for the same reason (2 gave blue pictures); the cache is "THM3".

@@ -161,10 +161,8 @@ static void mlpa_fill(FILE **files, uint8_t *dst, uint32_t len)
         uint32_t n = MIN(a->len - off, len - done);
         /* read into the aligned stage buffer, then copy */
         uint32_t pos = a->pos + off;
-        uint32_t t = mlpt_now();
         FIO_SeekSkipFile(files[a->file], pos, SEEK_SET);
         int got = FIO_ReadFile(files[a->file], mlpa.stage, n);
-        mlpt_add(MLPT_SOUND, t);
         if (got != (int) n) break;
         memcpy(dst + done, mlpa.stage, n);
         done += n;

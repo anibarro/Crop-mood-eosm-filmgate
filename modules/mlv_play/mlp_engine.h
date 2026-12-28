@@ -78,7 +78,6 @@ static const struct { uint32_t addr, instr, fnv; } mlpe_fp[] = {
 
 #define MLPE_HL(hi, lo) ((((uint32_t)(hi)) << 16) | ((uint32_t)(lo) & 0xFFFF))
 
-#include "mlp_stat.h"
 #include "mlp_skip.h"
 #include "mlp_level.h"
 
@@ -451,23 +450,17 @@ static int mlpe_run_job(void)
     mlpe_job_error = 1;
     if (MEM(MLPE_FOD_STATE) != 0)
     {
-        mlpt_fail(MLPX_BUSY);
         return 0;   /* a Canon job is running */
     }
-    uint32_t t = mlpt_now();
     if (mlp_hw_sem && take_semaphore(mlp_hw_sem, 500) != 0)
     {
-        mlpt_fail(MLPX_LOCK);
         return 0;
     }
-    mlpt_add(MLPT_LOCK, t);
-    t = mlpt_now();
     for (int i = 0; i < 7; i++) unreg(i);
 
     if (lock(mlpe.lock) & 1)
     {
         if (mlp_hw_sem) give_semaphore(mlp_hw_sem);
-        mlpt_fail(MLPX_BUSY);
         return 0;
     }
     configure(mlpe.args);
@@ -501,8 +494,6 @@ static int mlpe_run_job(void)
     engio_write(old_path);
     release(mlpe.lock);
     if (mlp_hw_sem) give_semaphore(mlp_hw_sem);
-    mlpt_add(MLPT_DEVELOP, t);
-    if (!done) mlpt_fail(MLPX_TIMEOUT);
     mlpe_job_error = done ? 0 : 2;
     return done;
 }
@@ -510,7 +501,7 @@ static int mlpe_run_job(void)
 /* MLP5d: hardware gain for reduced white level clips, checked on the clip's first frame, in two of the
  * tables the develop job loads every time (configure FF42CBA4):
  *   PPR table -> C0F08D1C (lens shading gain, 16-bit entries, 512 = 1.0), the photo's table x gain
- *   obinteg table -> C0F0E000: the four channel gains at words 21/25/29/33 (0x400 = 1.0)
+ *   obinteg table -> C0F0E000: one stop more at word 62
  * The split of the gain (mlpl_get_split) with the picture closest to the exact one is used. */
 static void mlpe_set_tables(int method, int gain_x1000)
 {
@@ -523,16 +514,10 @@ static void mlpe_set_tables(int method, int gain_x1000)
     {
         for (int i = 0; i < 128; i++)
         {
-            mlpe_ppr[i] = mlpl_entry(mlpe_ppr[i] & 0xFFFF, sp.shading, sp.max)
-                        | mlpl_entry(mlpe_ppr[i] >> 16, sp.shading, sp.max) << 16;
+            mlpe_ppr[i] = mlpl_entry(mlpe_ppr[i] & 0xFFFF, sp.shading)
+                        | mlpl_entry(mlpe_ppr[i] >> 16, sp.shading) << 16;
         }
-        static const int idx[4] = { 21, 25, 29, 33 };
-        for (int i = 0; i < 4; i++) mlpe_obi[idx[i]] = mlpl_entry(mlpe_obi[idx[i]], sp.wb, sp.max);
-
-        /* guesses, used only if the picture is closer with them: C0F0E0F8 is ML's "ISO push" (0x100: one
-         * stop) on DIGIC 4; C0F0E100..10C hold 0x800 for each channel, maybe 1.0 */
-        if (sp.extra == 1) mlpe_obi[62] |= 0x100;
-        if (sp.extra == 2) for (int i = 64; i < 68; i++) mlpe_obi[i] = 0xFFF;
+        if (sp.push) mlpe_obi[62] |= 0x100;         /* C0F0E0F8, "ISO push": one stop */
     }
     mlpe.args[MLPE_A_PPR]     = (uint32_t) mlpe_ppr;
     mlpe.args[MLPE_A_OBINTEG] = (uint32_t) mlpe_obi;
@@ -556,7 +541,6 @@ static void mlpe_check_gain(const void *frame, int w, int h, int bpp, int black1
     int g = mlpe_gain_x1000(black14, white14);
     mlpe_gain_method = mlpl_first_guess(g);
     mlpe_job_fast = 1;
-    for (int m = 0; m <= MLPL_METHODS; m++) mlpt_diff[m] = -1;
     mlpe_gain_state = 2;
     mlpe_gain_wait = mlpe_gain_wait_next;
     mlpe_gain_wait_next = MIN(mlpe_gain_wait_next * 2, 256);
@@ -580,20 +564,17 @@ static void mlpe_check_gain(const void *frame, int w, int h, int bpp, int black1
     if (!mlpe_run_job()) goto done;
     mlpe_measure(&c[1]);
     int plain = mlpl_difference(&c[0], &c[1]);
-    mlpt_diff[0] = plain;
     if (!mlpl_can_tell(plain)) goto done;       /* too dark (lens cap, night) */
 
     int best = plain;
-    for (int k = 0; k <= MLPL_METHODS; k++)
+    for (int k = 0; k < MLPL_METHODS; k++)
     {
-        /* the one that is known to work first; the others only if it does not */
-        int m = k ? k : mlpl_first_guess(g);
-        if (k && m == mlpl_first_guess(g)) continue;
+        /* the other one only if the first does not match */
+        int m = k ? 3 - mlpl_first_guess(g) : mlpl_first_guess(g);
         mlpe_set_tables(m, g);
         if (!mlpe_run_job()) continue;
         mlpe_measure(&c[1]);
         int diff = mlpl_difference(&c[0], &c[1]);
-        mlpt_diff[m] = diff;
         if (diff < best)
         {
             best = diff;
@@ -683,9 +664,6 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
         else if (mlpe_gain_state == 0 || (mlpe_gain_state == 2 && lines == 0))
             mlpe_check_gain(frame, w, h, bpp, black14, white14);
     }
-    mlpt_white = white14;
-    mlpt_method = needs_gain && mlpe_gain_state ? mlpe_gain_method : 0;
-    mlpt_state = needs_gain ? mlpe_gain_state : 0;
     mlpe_set_tables(needs_gain && mlpe_gain_state ? mlpe_gain_method : 0, needs_gain ? mlpe_gain_x1000(black14, white14) : 1000);
 
     /* MLP4g: every bit depth in place (no CPU copy), unless its in-place mode failed before;
@@ -710,7 +688,6 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
     int gw = w, gh = step > 1 ? (h / step) & ~1 : h;
     if (!mlpe_setup_geometry(gw, gh, direct, step))
     {
-        mlpt_fail(MLPX_MEMORY);
         mlpe_short = 1;
         return 0;
     }

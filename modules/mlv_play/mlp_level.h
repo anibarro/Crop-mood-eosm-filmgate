@@ -18,56 +18,38 @@
 
 /* ---- how the gain is split ---- */
 
-/* Seen on the camera (10-bit clips, 16.6x): shading 16.6x gave a picture darker than none, and so did 2x white
- * balance with 8.3x shading, whose entries go just over 4095.  So the values seem to have 12 bits and wrap
- * around.  The tables start at 512 (shading, 1.0) and up to 2032 (white balance, red), so within 12 bits
- * 8 x 2 = 16 seemed possible, but the white balance does not take 2x: difference 4300 (none: 1509).  What
- * works is one stop from C0F0E0F8 and the rest from the shading: 21, as good as exact. */
+/* Measured on the camera (10-bit clips, 16.6x): entries over 4095 wrap around, and the white balance gains
+ * do not take more either.  One stop from C0F0E0F8 and the rest from the shading table is as good as exact. */
 
-#define MLPL_METHODS 7
+#define MLPL_METHODS 2      /* 1: shading table; 2: shading table and one stop from C0F0E0F8 */
 
 struct mlpl_split
 {
-    int shading, wb;        /* gains x1000 */
-    int max;                /* largest table entry */
-    int extra;              /* 1: C0F0E0F8, one stop more; 2: a guess, no good on the camera */
+    int shading;            /* x1000 */
+    int push;
 };
 
 /* method 1..MLPL_METHODS; 0: no gain */
 static inline int mlpl_get_split(int method, int gain, struct mlpl_split *s)
 {
-    s->shading = s->wb = 1000;
-    s->max = 4095;
-    s->extra = 0;
-    switch (method)
-    {
-        case 1: break;
-        case 2: s->wb = 2015; break;
-        case 3: s->max = 8191; break;
-        case 4: s->max = 8191; s->wb = 2015; break;
-        case 5: s->max = 8191; s->wb = 4030; break;
-        case 6: s->extra = 1; break;
-        case 7: s->extra = 2; break;
-        default: return 0;
-    }
-    if (s->wb > gain) s->wb = gain;
-    s->shading = (int)((int64_t) gain * 1000 / s->wb);
-    if (s->extra) s->shading /= 2;
+    if (method < 1 || method > MLPL_METHODS) return 0;
+    s->push = method == 2;
+    s->shading = s->push ? gain / 2 : gain;
     if (s->shading < 1000) s->shading = 1000;
     return 1;
 }
 
-/* until the check has an answer */
+/* tried first, and used until the check has an answer */
 static inline int mlpl_first_guess(int gain)
 {
-    return gain < 3580 ? 1 : 6;         /* the largest shading entry is 1141; 6: exact on the camera (10-bit) */
+    return gain < 3580 ? 1 : 2;         /* the largest shading entry is 1141 */
 }
 
 /* a table entry never wraps: too little gain in the corners is better than a black hole */
-static inline uint32_t mlpl_entry(uint32_t value, int gain, int max)
+static inline uint32_t mlpl_entry(uint32_t value, int gain)
 {
     uint32_t v = (uint32_t)((uint64_t) value * gain / 1000);
-    return v > (uint32_t) max ? (uint32_t) max : v;
+    return v > 4095 ? 4095 : v;
 }
 
 /* the depth a clip was recorded with.  mlv_lite's 10..12-bit lossless modes store 14-bit values that

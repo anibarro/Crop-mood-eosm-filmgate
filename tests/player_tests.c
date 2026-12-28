@@ -282,16 +282,13 @@ static void test_split(void)
         for (int m = 1; m <= MLPL_METHODS; m++)
         {
             if (!mlpl_get_split(m, g, &s)) { printf("no split %d\n", m); fails++; continue; }
-            if ((int) mlpl_entry(0x475, s.shading, s.max) > s.max || (int) mlpl_entry(0x7F0, s.wb, s.max) > s.max
-                || s.shading < 1000 || s.wb < 1000) { printf("split %d does not fit\n", m); fails++; }
+            if (mlpl_entry(0x475, s.shading) > 4095 || s.shading < 1000) { printf("split %d does not fit\n", m); fails++; }
         }
-        /* the first guess: right in the middle of the picture, and the white balance is kept */
+        /* the first guess: right in the middle of the picture */
         mlpl_get_split(mlpl_first_guess(g), g, &s);
-        double red = mlpl_entry(0x7F0, s.wb, s.max) / 2032., green = mlpl_entry(0x400, s.wb, s.max) / 1024.;
-        double got = mlpl_entry(512, s.shading, s.max) / 512. * green * (s.extra ? 2 : 1), want = g / 1e3;
+        double got = mlpl_entry(512, s.shading) / 512. * (s.push ? 2 : 1), want = g / 1e3;
         /* 12 bits hold 16.0x: 0.1 stop less than the oldest 10-bit clips (2870) need */
         if (got / want < 0.92 || got / want > 1.01) { printf("%d: gain %.2f instead of %.2f\n", whites[i], got, want); fails++; }
-        if (fabs(red / green - 1) > 0.01) { printf("%d: colours change\n", whites[i]); fails++; }
         if (mlpl_get_split(0, g, &s)) { printf("method 0\n"); fails++; }
         if (mlpl_real_bits(14, 2048, whites[i]) != bits[i]) { printf("white %d: wrong depth\n", whites[i]); fails++; }
     }
@@ -463,7 +460,7 @@ static int dual_of(int bpp, double ratio, int first, double bright, int range)
         if (bpp == 14) pack((uint16_t *)(f + y * row), px, w, 14);
         else for (int x = 0; x < w; x++) ((uint16_t *)(f + y * row))[x] = px[x] << 2;
     }
-    int votes[5], r = mlps_dual_iso(f, bpp, w, h, 2048, range, votes);
+    int r = mlps_dual_iso(f, bpp, w, h, 2048, range);
     free(px); free(f);
     return r;
 }

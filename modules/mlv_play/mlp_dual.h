@@ -21,12 +21,11 @@
 /* Does the frame have two exposures?  1 yes, 0 no, -1 cannot tell (dark, or nothing but white).
  * bpp 14 (packed) or 16; black on the 14-bit scale; range: white - black.
  * The pairs can start on any row, also an odd one, so whole pairs are not compared: rows two apart have the
- * same colours and always the other exposure.  Even and odd rows are judged apart; both have to agree.
- * votes, for the info panel: even rows brighter / darker, odd rows brighter / darker, samples */
-static int mlps_dual_iso(const uint8_t *frame, int bpp, int w, int h, int black, int range, int votes[5])
+ * same colours and always the other exposure.  Even and odd rows are judged apart; both have to agree. */
+static int mlps_dual_iso(const uint8_t *frame, int bpp, int w, int h, int black, int range)
 {
     int valid[2] = { 0, 0 };
-    for (int i = 0; i < 5; i++) votes[i] = 0;
+    int votes[4] = { 0, 0, 0, 0 };          /* even rows brighter / darker, odd rows brighter / darker */
     if ((bpp != 14 && bpp != 16) || w < 256 || h < 256 || range < 1) return -1;
     for (int j = 0; j < 32; j++)
         for (int i = 0; i < 16; i++)
@@ -48,7 +47,6 @@ static int mlps_dual_iso(const uint8_t *frame, int bpp, int w, int h, int black,
                 else if (other * 5 > one * 7) votes[2 * p + 1]++;
             }
         }
-    votes[4] = valid[0] + valid[1];
     if (valid[0] < 40 || valid[1] < 40) return -1;
     for (int p = 0; p < 2; p++)
     {
