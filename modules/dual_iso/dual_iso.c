@@ -297,20 +297,20 @@ static int isoless_disable(uint32_t start_addr, int size, int count, uint32_t* b
 
 static struct semaphore * isoless_sem = 0;
 
-/* Photo mode: always enable */
-/* LiveView: only enable in movie mode */
+/* This build: movie RAW only.  The sensor reads two ISOs from just before a recording starts until it
+ * stops; the idle preview keeps one ISO (clean picture).  Photos are never touched. */
 /* Refresh the parameters whenever you change something from menu */
 static int enabled_lv = 0;
 static int enabled_ph = 0;
 
-/* thread safe */
-static unsigned int isoless_refresh(unsigned int ctx)
-{
-    if (!job_state_ready_to_take_pic())
-        return 0;
+/* mlv_lite is recording, or about to (MLV_REC_EVENT_PREPARING ... STOPPING / STOPPED) */
+static volatile int isoless_rec_active = 0;
 
+/* thread safe */
+static void isoless_update_patches(unsigned int ctx)
+{
     if (!isoless_sem)
-        return 0;
+        return;
 
     take_semaphore(isoless_sem, 0);
 
@@ -325,17 +325,18 @@ static unsigned int isoless_refresh(unsigned int ctx)
     if (PHOTO_CMOS_ISO_COUNT > COUNT(backup_lv)) goto end;
     
     static int prev_sig = 0;
-    int sig = isoless_recovery_iso + (lvi << 16) + (raw_mv << 17) + (raw_ph << 18) + (isoless_hdr << 24) + (isoless_alternate << 25) + (isoless_file_prefix << 26) + get_shooting_card()->file_number * isoless_alternate + lens_info.raw_iso * 1234;
+    int sig = isoless_recovery_iso + (lvi << 16) + (raw_mv << 17) + (raw_ph << 18) + (isoless_hdr << 24) + (isoless_alternate << 25) + (isoless_file_prefix << 26) + (isoless_rec_active << 27) + get_shooting_card()->file_number * isoless_alternate + lens_info.raw_iso * 1234;
     int setting_changed = (sig != prev_sig);
     prev_sig = sig;
 
-    /* Single-ISO LV preview when idle; FRAME dual ISO only while recording RAW. */
-    int need_dual_lv = isoless_hdr && raw_mv && FRAME_CMOS_ISO_START && lv_dispsize != 10 && RECORDING_RAW;
+    /* Single-ISO LV preview when idle; FRAME dual ISO only for the recording.  No x10 check:
+     * mlv_lite leaves x10 by itself right after MLV_REC_EVENT_PREPARING. */
+    int need_dual_lv = isoless_hdr && raw_mv && FRAME_CMOS_ISO_START && isoless_rec_active;
 
-    int need_dual_ph = isoless_hdr && raw_ph && PHOTO_CMOS_ISO_START
-        && ((get_shooting_card()->file_number % 2) || !isoless_alternate);
+    /* photos: standard Canon behaviour, whatever the setting for movies */
+    int need_dual_ph = 0;
     
-    if (enabled_lv && (setting_changed || lv_dispsize == 10 || !need_dual_lv))
+    if (enabled_lv && (setting_changed || !need_dual_lv))
     {
         isoless_disable(FRAME_CMOS_ISO_START, FRAME_CMOS_ISO_SIZE, FRAME_CMOS_ISO_COUNT, backup_lv);
         enabled_lv = 0;
@@ -394,6 +395,13 @@ static unsigned int isoless_refresh(unsigned int ctx)
 
 end:
     give_semaphore(isoless_sem);
+}
+
+static unsigned int isoless_refresh(unsigned int ctx)
+{
+    /* do not touch anything while a picture is being taken */
+    if (job_state_ready_to_take_pic())
+        isoless_update_patches(ctx);
     return 0;
 }
 
@@ -437,140 +445,6 @@ int dual_iso_set_recovery_iso(int iso)
     /* apply the new settings right now */
     isoless_refresh(CTX_SET_RECOVERY_ISO);
     return 1;
-}
-
-/* Detect alternating dual-ISO scan lines in a YUV422 buffer and remove banding
- * by copying one exposure onto the other. Returns 1 if destriped. */
-static int isoless_yuv_destripe(uint32_t* lv, int show_bright)
-{
-    int avg[5];
-    int best_score = 0;
-    int period = 0;
-    int max_i = 0;
-    int min_i = 0;
-    int max_b = 0;
-    int min_b = 0;
-
-    for (int rep = 2; rep <= 5; rep++)
-    {
-        for (int i = 0; i < rep; i++)
-            avg[i] = 0;
-
-        int num = 0;
-        for (int y = os.y0; y < os.y_max; y++)
-        {
-            for (int x = os.x0; x < os.x_max; x += 32)
-            {
-                uint32_t uyvy = lv[BM2LV(x, y) / 4];
-                int luma = (((((uyvy) >> 24) & 0xFF) + (((uyvy) >> 8) & 0xFF)) >> 1);
-                avg[y % rep] += luma;
-                num++;
-            }
-        }
-
-        int min = INT_MAX;
-        int max = INT_MIN;
-        int mini = 0;
-        int maxi = 0;
-        for (int i = 0; i < rep; i++)
-        {
-            avg[i] = avg[i] * rep / num;
-            if (avg[i] < min)
-            {
-                min = avg[i];
-                mini = i;
-            }
-            if (avg[i] > max)
-            {
-                max = avg[i];
-                maxi = i;
-            }
-        }
-
-        int score = max - min;
-        if (score > best_score)
-        {
-            period = rep;
-            best_score = score;
-            min_i = mini;
-            max_i = maxi;
-            max_b = max;
-            min_b = min;
-        }
-    }
-
-    if (best_score < 5)
-    {
-        /* Dual ISO always alternates every 2 lines; force de-stripe if detection was weak. */
-        if (dual_iso_is_active())
-        {
-            int avg0 = 0;
-            int avg1 = 0;
-            int n = 0;
-            period = 2;
-            for (int y = os.y0; y < os.y_max - 1; y += 2)
-            {
-                for (int x = os.x0; x < os.x_max; x += 32)
-                {
-                    uint32_t uyvy0 = lv[BM2LV(x, y) / 4];
-                    uint32_t uyvy1 = lv[BM2LV(x, y + 1) / 4];
-                    avg0 += (((((uyvy0) >> 24) & 0xFF) + (((uyvy0) >> 8) & 0xFF)) >> 1);
-                    avg1 += (((((uyvy1) >> 24) & 0xFF) + (((uyvy1) >> 8) & 0xFF)) >> 1);
-                    n++;
-                }
-            }
-            if (n)
-            {
-                max_i = (avg0 >= avg1) ? 0 : 1;
-                min_i = 1 - max_i;
-                best_score = 10;
-            }
-        }
-        if (best_score < 5)
-            return 0;
-    }
-
-    /* one exposure too bright or too dark? pick the usable one */
-    if (min_b < 10)
-        show_bright = 1;
-    if (max_b > 245)
-        show_bright = 0;
-
-    for (int y = os.y0; y < os.y_max; y++)
-    {
-        uint32_t* line = &(lv[BM2LV_R(y) / 4]);
-        int ref_y = y / period * period + (show_bright ? max_i : min_i);
-        if (ref_y < 0) continue;
-        if (y == ref_y) continue;
-        uint32_t* ref = &(lv[BM2LV_R(ref_y) / 4]);
-        memcpy(line, ref, vram_lv.pitch);
-    }
-    return 1;
-}
-
-static unsigned int isoless_playback_fix(unsigned int ctx)
-{
-    if (is_7d || is_1100d)
-        return 0; /* seems to cause problems, figure out why */
-
-    if (!isoless_hdr) return 0;
-    if (!is_play_or_qr_mode()) return 0;
-
-    static int aux = INT_MIN;
-    if (!should_run_polling_action(1000, &aux))
-        return 0;
-
-    uint32_t* lv = (uint32_t*)get_yuv422_vram()->vram;
-    if (!lv) return 0;
-
-    static int show_bright = 0;
-    show_bright = !show_bright;
-
-    if (!isoless_yuv_destripe(lv, show_bright))
-        return 0;
-
-    bmp_printf(FONT_MED, 0, 0, "%s", show_bright ? "Bright" : "Dark");
-    return 0;
 }
 
 static MENU_UPDATE_FUNC(isoless_check)
@@ -913,6 +787,25 @@ static struct menu_entry isoless_expo_menu[] =
 /* callback routine for mlv_rec to add a custom DISO block after recording started (which already was specified in mlv.h in definition phase) */
 static void isoless_mlv_rec_cbr (uint32_t event, void *ctx, mlv_hdr_t *hdr)
 {
+    if (event != MLV_REC_EVENT_PREPARING)
+    {
+        /* STOPPING, or STOPPED (also sent when a start was given up): back to one ISO */
+        isoless_rec_active = 0;
+        isoless_update_patches(CTX_SHOOT_TASK);
+        return;
+    }
+
+    /* Patch the ISO table here and not from CBR_SHOOT_TASK once RECORDING_RAW is set: mlv_lite's
+     * "small hacks" stop Canon's exposure task (the one that sends the table to the sensor) before
+     * that, so the first frames, or the whole clip, would have had a single ISO. */
+    if (isoless_hdr)
+    {
+        isoless_rec_active = 1;
+        isoless_update_patches(CTX_SHOOT_TASK);
+        if (enabled_lv)
+            msleep(100);    /* a few frames, so the sensor has it (mlv_lite waits for 2 more) */
+    }
+
     /* construct a free-able pointer to later pass it to mlv_rec_queue_block */
     mlv_diso_hdr_t *dual_iso_block = malloc(sizeof(mlv_diso_hdr_t));
     
@@ -920,13 +813,8 @@ static void isoless_mlv_rec_cbr (uint32_t event, void *ctx, mlv_hdr_t *hdr)
     mlv_set_type((mlv_hdr_t *)dual_iso_block, "DISO");
     dual_iso_block->blockSize = sizeof(mlv_diso_hdr_t);
     
-    /* DISO is written at MLV_REC_EVENT_PREPARING, before RECORDING_RAW and
-     * before the FRAME CMOS dual-ISO patch is applied (single-ISO preview).
-     * Use isoless_hdr for movie metadata, not enabled_lv. */
-    if (is_movie_mode())
-        dual_iso_block->dualMode = dual_iso_is_enabled() ? 1 : 0;
-    else
-        dual_iso_block->dualMode = dual_iso_is_active() ? 1 : 0;
+    /* what this clip really has: the patch was applied above */
+    dual_iso_block->dualMode = dual_iso_is_active() ? 1 : 0;
     dual_iso_block->isoValue = isoless_recovery_iso;
     
     /* finally pass it to mlv_rec which will free the block when it has been processed */
@@ -1317,7 +1205,7 @@ static unsigned int isoless_init()
         return 1;
     }
     
-    mlv_rec_register_cbr(MLV_REC_EVENT_PREPARING, &isoless_mlv_rec_cbr, NULL);
+    mlv_rec_register_cbr(MLV_REC_EVENT_PREPARING | MLV_REC_EVENT_STOPPING | MLV_REC_EVENT_STOPPED, &isoless_mlv_rec_cbr, NULL);
     
     return 0;
 }
@@ -1334,7 +1222,6 @@ MODULE_INFO_END()
 
 MODULE_CBRS_START()
     MODULE_CBR(CBR_SHOOT_TASK, isoless_refresh, CTX_SHOOT_TASK)
-    MODULE_CBR(CBR_SHOOT_TASK, isoless_playback_fix, CTX_SHOOT_TASK)
 MODULE_CBRS_END()
 
 MODULE_CONFIGS_START()

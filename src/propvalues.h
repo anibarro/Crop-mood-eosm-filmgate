@@ -119,6 +119,10 @@ extern struct bmp_ov_loc_size os;
 
 bool is_movie_mode();
 
+/* 1 = the camera's mode dial is on a photo mode: FilmGate stays out of the way (no buttons, menu,
+ * overlays, exposure override or crop presets), so the camera works as with Canon's firmware. */
+int canon_photo_mode(void);
+
 #ifndef _beep_c_
 extern int beep_enabled;
 #endif

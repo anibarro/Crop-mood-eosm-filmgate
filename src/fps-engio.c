@@ -118,7 +118,7 @@ static CONFIG_INT("fps.override", fps_override, 0);
 static inline int get_fps_override()
 {
 #ifdef FEATURE_FPS_OVERRIDE
-    return fps_override;
+    return fps_override && is_movie_mode();     /* never in photo modes */
 #else
     return 0;
 #endif

@@ -7703,7 +7703,7 @@ void show_welcome_screen()
 /* Canon menu open on an HDMI monitor that shows the 960x540 margins */
 static int canon_menu_hdmi_margins(void)
 {
-    return MENU_MODE && !menu_shown && ext_monitor_hdmi && hdmi_code != 2
+    return MENU_MODE && !menu_shown && !canon_photo_mode() && ext_monitor_hdmi && hdmi_code != 2
         && DISPLAY_IS_ON && !sensor_cleaning && !ml_shutdown_requested;
 }
 
@@ -7755,7 +7755,7 @@ menu_task( void* unused )
                 }
 #endif
             }
-            else
+            else if (!canon_photo_mode())   /* no ML menu in photo modes */
             {
                 menu_open();
                 initial_mode = shooting_mode;
@@ -7794,6 +7794,7 @@ menu_task( void* unused )
                 int shooting_mode_changed = (initial_mode != shooting_mode);
 #endif
                 if (sensor_cleaning ||
+                    canon_photo_mode() ||
                     shooting_mode_changed ||
                     gui_state == GUISTATE_MENUDISP ||
                     (!DISPLAY_IS_ON && CURRENT_GUI_MODE != GUIMODE_PLAY))

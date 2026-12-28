@@ -17,6 +17,10 @@
 int boot_logo_is_active(void) __attribute__((weak));
 int boot_logo_is_active(void) { return 0; }
 
+/* same for the installer build: the real one is in propvalues.c */
+int canon_photo_mode(void) __attribute__((weak));
+int canon_photo_mode(void) { return 0; }
+
 void* get_current_dialog_handler()
 {
     struct gui_task * current = gui_task_list.current;
@@ -48,6 +52,7 @@ static void print_dialog_handler_stack()
 
 void canon_gui_disable_front_buffer()
 {
+    if (canon_photo_mode()) return;     /* photo modes: Canon always draws its own screen */
 BMP_LOCK(
     if (WINSYS_BMP_DIRTY_BIT_NEG == 0)
     {

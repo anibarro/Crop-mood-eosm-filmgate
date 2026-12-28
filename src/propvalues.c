@@ -154,6 +154,12 @@ bool FAST is_movie_mode()
     #endif
 }
 
+int FAST canon_photo_mode(void)
+{
+    extern int ml_started;      /* the mode is not known yet while ML starts */
+    return ml_started && !is_movie_mode();
+}
+
 volatile int shutter_count = 0;
 volatile int shutter_count_plus_lv_actuations = 0;
 PROP_HANDLER(PROP_SHUTTER_COUNTER)

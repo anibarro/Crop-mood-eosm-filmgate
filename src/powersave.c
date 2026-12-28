@@ -479,6 +479,7 @@ int film_view_redraw(void)
 {
     extern int kill_canon_gui_mode;
     extern int (*film_marks_ready_hook)(void);
+    if (canon_photo_mode()) return 0;
     if (lv && overlay_black_held())
     {
         canon_gui_disable_front_buffer();   /* whoever asked, and whoever switched it on */
@@ -497,6 +498,7 @@ int film_view_redraw(void)
 /* also called from _redraw_do */
 void idle_kill_flicker()
 {
+    if (canon_photo_mode()) return;
     if (overlay_black_held())
     {
         canon_gui_disable_front_buffer();   /* only keep Canon out */
@@ -564,6 +566,30 @@ static void idle_stop_killing_flicker()
     }
 }
 #endif
+
+/* The mode dial was turned to a photo mode (zebra.c): end ML's own power saving and give the screen
+ * back.  idle_powersave_step does not run in photo modes; Canon's own power saving does. */
+void idle_leave_for_photo_mode(void)
+{
+    extern int clearscreen;
+
+    idle_wakeup_reset_counters(0);
+
+    if (idle_display_dim_after && !idle_countdown_display_dim_prev) idle_display_undim();
+    if (idle_display_turn_off_after && !idle_countdown_display_off_prev) idle_display_on();
+    if (idle_display_global_draw_off_after && !idle_countdown_globaldraw_prev) idle_globaldraw_en();
+    if (clearscreen == 2 && !idle_countdown_clrscr_prev) idle_bmp_on();
+    idle_countdown_display_dim_prev = idle_countdown_display_off_prev = 1;
+    idle_countdown_globaldraw_prev = idle_countdown_clrscr_prev = 1;
+
+#ifdef CONFIG_KILL_FLICKER
+    idle_countdown_killflicker_prev = 1;
+    overlay_black_release();
+    kill_flicker_hold_until = get_ms_clock();
+#endif
+    if (lv) bmp_on();
+    canon_gui_enable_front_buffer(0);
+}
 
 /* called from zebra.c (only in LiveView) */
 void idle_powersave_step()

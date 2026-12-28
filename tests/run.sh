@@ -39,6 +39,18 @@ python3 tests/extract.py $CR function slim_film_apply > "$OUT/crop_rec_apply_sni
   python3 tests/extract.py $CR function std_fps_shown_x100
   python3 tests/extract.py $CR function std_fps_snap
 } > "$OUT/crop_rec_fps_snippet.h"
+# the sensor sampling set-up and the label of the clips (tests/sampling_tests.c)
+{
+  grep -E '^#define (AR_[0-9_]+|CROP_[A-Za-z0-9_]+|Anam_[A-Za-z]+|High_FPS|mv1080|mv1080_3_2) +\((crop_preset_ar|crop_preset_1x[13]_res|crop_preset_3x3_res) ==' $CR
+  python3 tests/extract.py $CR function is_supported_mode
+  python3 tests/extract.py $CR function crop_rec_apply_sampling
+  echo "static void set_cmos(int * cmos_new) {"
+  sed -n '/cmos_new\[5\] used for vertical offset/,/menu overrides/p' $CR | sed '$d'
+  echo "}"
+  echo "static void set_adtg(struct adtg_new * adtg_new) {"
+  sed -n '/ADTG2\[0x800C\] = 2: vertical/,/PowerSaveTiming & ReadOutTiming/p' $CR | sed '$d'
+  echo "}"
+} > "$OUT/crop_rec_sampling_snippets.h"
 
 # 2. structure check: the film table exists once, in src/film-formats.h only
 if grep -n '"Super 8 Actual"\|"A35 Anamorphic 2x"' modules/crop_rec/crop_rec.c modules/mlv_lite/mlv_lite.c; then
@@ -46,7 +58,7 @@ if grep -n '"Super 8 Actual"\|"A35 Anamorphic 2x"' modules/crop_rec/crop_rec.c m
 fi
 
 # 3. build and run
-for t in film settings menu gain ltc fps anim thumb; do
+for t in film settings menu gain ltc fps anim thumb sampling; do
   echo "== $t"
   gcc $CF -o "$OUT/$t" tests/${t}_tests.c -lm
   "$OUT/$t"

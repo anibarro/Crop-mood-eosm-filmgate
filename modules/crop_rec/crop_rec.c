@@ -399,8 +399,7 @@ static int slim_handle_set_button(unsigned int key)
  * CMOS refresh runs from CBR_SHOOT_TASK (do not block the key handler). */
 static void slim_toggle_dual_iso(void)
 {
-    /* Dual ISO is disabled in every mode: the module is not built, and nothing may
-     * switch it on through a config variable either. */
+    dual_iso_set_enabled(!dual_iso_is_enabled());
 }
 
 /* ISO arrow shortcuts: when Dual ISO is ON, step primary+recovery as a pair. */
@@ -821,6 +820,9 @@ static int is_720p()
 static int is_supported_mode()
 {
     if (!lv) return 0;
+
+    /* photo modes: Canon's own sensor readout */
+    if (!is_movie_mode()) return 0;
 
     if (0)
     {
@@ -4447,7 +4449,7 @@ static int slim_film_frame_height(void);
 
 static void update_patch()
 {
-    if (CROP_PRESET_MENU)
+    if (CROP_PRESET_MENU && is_movie_mode())
     {
         /* update preset */
         crop_preset = CROP_PRESET_MENU;
@@ -8291,8 +8293,97 @@ static struct menu_entry tour_menu_entries[] =
     },
 };
 
+/* The AF method (FlexiZone Single / Multi) is one Canon setting for photos and movies.  The movie
+ * presets need a certain one: remember what the user had before the first change (+1; 0 = nothing
+ * to put back) and restore it in photo modes. */
+static CONFIG_INT("crop.photo_af_method", photo_af_method, 0);
+static int eosm_af_multi_set = 0;
+static int eosm_af_single_set = 0;
+
+static void movie_set_lv_af_mode(int mode)
+{
+    if (!photo_af_method)
+        photo_af_method = lv_af_mode + 1;
+    set_lv_af_mode(mode);
+}
+
+/* Photo modes: the camera works as with Canon's firmware.  Undo what the movie presets changed, then
+ * do nothing. */
+static int slim_was_photo = 0;
+static void slim_photo_mode_step(void)
+{
+    static int undo_since = 0;      /* Live View is steady since (ms) */
+    static int undo_pending = 1;    /* also when the camera starts in a photo mode */
+    extern volatile int film_canvas_handoff;
+
+    if (!slim_was_photo)
+    {
+        slim_was_photo = 1;
+        undo_pending = 1;
+        undo_since = 0;
+
+        /* any black cover over the movie preview */
+        slim_canvas_pending = 0;
+        slim_cover_on = 0;
+        film_canvas_handoff = 0;
+        lv_check_pending = 0;
+    }
+
+    int bounce = 0;
+    if (patch_active)
+    {
+        /* normally done already, when Live View restarted in the new mode (PROP_LV_ACTION) */
+        update_patch();
+        bounce = lv;
+    }
+
+    if (bounce)
+    {
+        /* the readout was changed in the middle of Live View: a zoom step makes Canon set it up again */
+        undo_pending = 1;
+        undo_since = 0;
+        set_zoom(lv_dispsize == 1 ? 5 : 1);
+    }
+
+    if (!undo_pending)
+        return;
+
+    if (!lv || lens_info.job_state || get_halfshutter_pressed())
+    {
+        undo_since = 0;
+        return;
+    }
+
+    int now = get_ms_clock();
+    if (!undo_since)
+        undo_since = now;
+    if (now - undo_since < 700)
+        return;
+
+    /* once: x1 (the movie presets run in x5) and the user's AF method */
+    undo_pending = 0;
+    if (lv_dispsize != 1)
+        set_zoom(1);
+    if (photo_af_method)
+    {
+        int af = photo_af_method - 1;
+        photo_af_method = 0;
+        eosm_af_multi_set = 0;      /* the movie presets may set theirs again */
+        eosm_af_single_set = 0;
+        if (af != lv_af_mode)
+            set_lv_af_mode(af);
+    }
+}
+
 static unsigned int crop_rec_polling_cbr(unsigned int unused)
 {
+    if (!is_movie_mode() && !ml_shutdown_requested && !sensor_cleaning)
+    {
+        slim_photo_track();
+        slim_photo_mode_step();
+        return CBR_RET_CONTINUE;
+    }
+
     slim_main_dial_apply();     /* V10: dial steps counted by the key handler */
 
     /* V10 Chart Tour: the slim menu does not call .select, so it starts on the value, when the menu closes */
@@ -8305,7 +8396,8 @@ static unsigned int crop_rec_polling_cbr(unsigned int unused)
             tour_running = 0;
     }
 
-    ratefix_poll();         /* V10: the half-rate preview on the 1072-row readouts */
+    if (is_movie_mode())
+        ratefix_poll();     /* V10: the half-rate preview on the 1072-row readouts */
 
     /* V10: the Frame Guide's bands (cropmarks.c), and its row shown only for frames that offer one */
     {
@@ -8409,6 +8501,12 @@ static unsigned int crop_rec_polling_cbr(unsigned int unused)
     static int slim_lv_seen = 0;
     static int slim_lv_was_off = 0;
     static int slim_lv_back_ms = 0;
+    if (slim_was_photo)
+    {
+        /* back from a photo mode: the same as Live View coming back */
+        slim_was_photo = 0;
+        slim_lv_seen = slim_lv_was_off = 1;
+    }
     if (!lv)
     {
         /* a real exit only, not ML pausing Live View (after a recording, 1x3 switch) */
@@ -8654,8 +8752,6 @@ static unsigned int crop_rec_polling_cbr(unsigned int unused)
              */
              
             {
-                static int eosm_af_multi_set = 0;
-                static int eosm_af_single_set = 0;
                 if (CROP_PRESET_MENU != CROP_PRESET_3X3)
                 {
                     eosm_af_multi_set = 0;
@@ -8669,7 +8765,7 @@ static unsigned int crop_rec_polling_cbr(unsigned int unused)
                 if (lv_af_mode == 1 && CROP_PRESET_MENU == CROP_PRESET_3X3 && !eosm_af_multi_set)
                 {
                     gui_uilock(UILOCK_EVERYTHING);
-                    set_lv_af_mode(3); // Set it to FlexiZone - Multi
+                    movie_set_lv_af_mode(3); // Set it to FlexiZone - Multi
                     gui_uilock(UILOCK_NONE);
                     eosm_af_multi_set = 1;
                     NotifyBox(2500,"AF mode was set to FlexiZone Multi");
@@ -8689,7 +8785,7 @@ static unsigned int crop_rec_polling_cbr(unsigned int unused)
             if (!is_manual_focus() && lv_af_mode != 1 && !eosm_af_single_set) // AF mode not set to FlexiZone - Single
             {
                 gui_uilock(UILOCK_EVERYTHING);
-                set_lv_af_mode(1); // Set it to FlexiZone - Single
+                movie_set_lv_af_mode(1); // Set it to FlexiZone - Single
                 gui_uilock(UILOCK_NONE);
                 eosm_af_single_set = 1;
                 NotifyBox(2500,"AF mode was set to FlexiZone Single");
@@ -9541,52 +9637,49 @@ int raw_lv_settings_still_valid()
     return 1;
 }
 
+/* Pixel binning / line skipping of the installed preset, into raw_capture_info.  Returns 1 if a preset
+ * is installed.  Also called by the raw backend (raw.c), instead of its own guess from the zoom level
+ * (x5 = 1:1), and by mlv_lite right before it writes the clip's RAWC block.  The guess used to stay in
+ * raw_capture_info until raw_info_update_cbr corrected it, on every raw update from any task
+ * (histogram, waveform ...): a recording started in between was labelled 1x1 instead of 3x1, and
+ * was shown squeezed. */
+int crop_rec_apply_sampling()
+{
+    /* the same condition as the sensor hooks: at x1, x10 and in photo mode they leave Canon's own readout
+     * alone, and the raw backend knows that one */
+    if (!patch_active || !is_supported_mode() || (!is_DIGIC_5 && lv_dispsize > 1))
+        return 0;
+
+    int bx, by, sy;
+    switch (crop_preset)
+    {
+        case CROP_PRESET_1X1: bx = 1; by = 1; sy = 0; break;
+        case CROP_PRESET_1X3: bx = 3; by = 1; sy = 0; break;
+        case CROP_PRESET_3X3: bx = 3; by = 1; sy = 2; break;
+        default: return 0;
+    }
+
+    raw_capture_info.binning_x  = bx; raw_capture_info.skipping_x = 0;
+    raw_capture_info.binning_y  = by; raw_capture_info.skipping_y = sy;
+    raw_capture_info.offset_x   = raw_capture_info.offset_y = SHRT_MIN;     /* not implemented yet */
+    return 1;
+}
+
 static unsigned int raw_info_update_cbr(unsigned int unused)
 {
     if (patch_active)
     {
-        /* not implemented yet */
-        raw_capture_info.offset_x = raw_capture_info.offset_y   = SHRT_MIN;
-
         if (!is_DIGIC_5) // needed for 700D and similair models
         {
             if (lv_dispsize > 1)
             {
                 /* raw backend gets it right */
+                raw_capture_info.offset_x = raw_capture_info.offset_y = SHRT_MIN;
                 return 0;
             }
         }
 
-        /* update horizontal pixel binning parameters */
-        switch (crop_preset)
-        {
-            case CROP_PRESET_1X1:
-                raw_capture_info.binning_x    = raw_capture_info.binning_y  = 1;
-                raw_capture_info.skipping_x   = raw_capture_info.skipping_y = 0;
-                break;
-
-            case CROP_PRESET_1X3:
-            case CROP_PRESET_3X3:
-                raw_capture_info.binning_x = 3; raw_capture_info.skipping_x = 0;
-                break;
-        }
-
-        /* update vertical pixel binning / line skipping parameters */
-        switch (crop_preset)
-        {
-            case CROP_PRESET_1X3:
-            case CROP_PRESET_1X1:
-                raw_capture_info.binning_y = 1; raw_capture_info.skipping_y = 0;
-                break;
-
-            case CROP_PRESET_3X3:
-            {
-                int b = 1;
-                int s = 2;
-                raw_capture_info.binning_y = b; raw_capture_info.skipping_y = s;
-                break;
-            }
-        }
+        crop_rec_apply_sampling();
 
         if (is_EOSM)
         {
@@ -9940,6 +10033,7 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(Arrows_U_D)
     MODULE_CONFIG(more_hacks)
     MODULE_CONFIG(crop_settings_ver)
+    MODULE_CONFIG(photo_af_method)
 MODULE_CONFIGS_END()
 
 MODULE_CBRS_START()

@@ -706,6 +706,7 @@ PROP_HANDLER(PROP_LV_DISPSIZE)
      * for touch-screen controls, this works reasonably well,
      * but still stays in the disabled zoom mode for a split-second */
     if (RECORDING) return;
+    if (canon_photo_mode()) return;
 
     if (zoom_disable_x1 && zoom == 0x81)
     {
@@ -1483,7 +1484,6 @@ static MENU_UPDATE_FUNC(iso_display)
 #ifdef CONFIG_SLIM_MENUS
     /* The INFO shortcut changes this config directly; read the same source
      * so menu and Quick Panel update immediately after either path. */
-    /* Dual ISO is disabled in every mode, so the ISO row is never locked by it. */
     int raw = lens_info.iso ? lens_info.iso_equiv_raw : 72; /* Auto shows as 100 */
     if (gain_display())
     {
@@ -2731,7 +2731,7 @@ void zoom_sharpen_step()
     static int sa = 100;
     static int sh = 100;
     
-    if (zoom_sharpen && lv && lv_dispsize > 1 && (!HALFSHUTTER_PRESSED || zoom_was_triggered_by_halfshutter) && !gui_menu_shown()) // bump contrast/sharpness
+    if (zoom_sharpen && !canon_photo_mode() && lv && lv_dispsize > 1 && (!HALFSHUTTER_PRESSED || zoom_was_triggered_by_halfshutter) && !gui_menu_shown()) // bump contrast/sharpness
     {
         if (co == 100)
         {
@@ -5934,11 +5934,14 @@ shoot_task( void* unused )
         priority_feature_enabled = 0;
 
         /* when we received a message, redraw immediately */
-        if (k%5 == 0 || !err) misc_shooting_info();
+        if ((k%5 == 0 || !err) && !canon_photo_mode()) misc_shooting_info();
 
 #if defined(CONFIG_MODULES)
         module_exec_cbr(CBR_SHOOT_TASK);
 #endif
+
+        /* Photo modes: nothing else.  The modules above run, so they can undo their changes. */
+        if (canon_photo_mode()) continue;
 
         #ifdef FEATURE_MLU_HANDHELD_DEBUG
         if (mlu_handled_debug) big_bmp_printf(FONT_MED, 50, 100, "%s", mlu_msg);

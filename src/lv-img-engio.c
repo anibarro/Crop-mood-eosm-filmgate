@@ -808,6 +808,7 @@ void digic_iso_step()
     if (!DISPLAY_IS_ON && NOT_RECORDING) return;
     if (!lv) return;
     if (lv_paused) return;
+    if (canon_photo_mode()) return;
     int mv = is_movie_mode();
     if (mv && lens_info.iso == 0) return; // no auto ISO, please
 #endif

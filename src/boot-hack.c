@@ -524,7 +524,10 @@ static void my_big_init_task()
     debug_init();
     call_init_funcs();
     extern void boot_logo_show(void);
-    boot_logo_show();
+    /* the start-up screen is for movie mode: started in a photo mode, the camera shows Canon's screen
+     * only (the mode arrives with the first properties) */
+    for (int i = 0; i < 20 && !is_movie_mode(); i++) msleep(10);
+    if (is_movie_mode()) boot_logo_show();
     msleep(200); // leave some time for property handlers to run
 
     #if defined(CONFIG_AUTOBACKUP_ROM)
