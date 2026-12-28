@@ -8,6 +8,7 @@
 #include <string.h>
 #include <math.h>
 #include "../modules/mlv_play/mlp_render.h"
+#include "../modules/mlv_play/mlp_skip.h"
 
 /* core layout, copied from src/raw.h for the cross-check */
 struct raw_pixblock
@@ -160,8 +161,113 @@ static void test_yuv(void)
     CHECK((int8_t)(blue & 0xFF) > 100, "blue has U > 0");
 }
 
+/* ---- fewer rows while playing (mlp_skip.h), with the engine's real register set-up ---- */
+#define MIN(a,b) ((a) < (b) ? (a) : (b))
+#define MAX(a,b) ((a) > (b) ? (a) : (b))
+#define COUNT(x) ((int)(sizeof(x) / sizeof((x)[0])))
+#define UNCACHEABLE(x) (x)
+#define fio_malloc malloc
+#define fio_free free
+#define MLP3_LIST8_ROM 0
+#define MLP3_ARGS_WORDS 64
+#define MLP3_LIST8_PAIRS 0
+enum { MLPE_A_LIST8, MLPE_A_LIST28, MLPE_A_LIST32, MLPE_A_RD1_ADDR, MLPE_A_RD1_OFF, MLPE_A_WR1_ADDR };
+static uint32_t mlp3_list28[1], mlp3_list32[1];
+static uint32_t regs[0x100 / 4];        /* C0F26A00..: the frame's EDMAC channel */
+static uint32_t *mlpe_list_copy(const uint32_t *src, int pairs) { (void) src; (void) pairs; return malloc(4); }
+static void mlpe_list_set(uint32_t *l, uint32_t reg, uint32_t val)
+{
+    (void) l;
+    if ((reg & ~0xFFu) == 0xC0F26A00u) regs[(reg & 0xFF) / 4] = val;
+}
+/* addresses are not used here: they only fit 32 bits on the camera */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpointer-to-int-cast"
+#include "mlp_geometry_snippet.h"
+#pragma GCC diagnostic pop
+
+/* walks the EDMAC as the hardware does; every row read must be a whole step from the last one */
+static void walk(int w, int h, int bpp, int step)
+{
+    int gh = step > 1 ? (h / step) & ~1 : h;
+    int row = w * bpp / 8;
+    if (!mlpe_setup_geometry(w, gh, bpp, step, h)) { printf("geometry %dx%d refused\n", w, h); fails++; return; }
+#define R(o) ((int32_t) regs[(o) / 4])
+    int xn = R(0x0C) & 0xFFFF, yn = (uint32_t) R(0x0C) >> 16;
+    int xb = R(0x10) & 0xFFFF, xa = R(0x14) & 0xFFFF, ya = (uint32_t) R(0x14) >> 16;
+    int64_t start = (step > 1 ? (int64_t)(MLPS_FIRST - 1) * row : 0) + row, p = start;
+    int shown = mlps_shown_rows(h), valid = step > 1 ? (shown / step) & ~1 : shown;
+    for (int j = 0; j <= yn; j++)
+        for (int i = 0; i <= xn; i++)
+        {
+            int last = i == xn, x = last ? xb : xa;
+            for (int k = 0; k <= ya; k++)
+            {
+                /* where the tiling needs this row of this tile */
+                int64_t want = start + (int64_t)(j * 432 + k) * step * row + i * (288 * bpp / 8);
+                if (p != want) { printf("%dx%d step %d: tile %d,%d row %d reads the wrong place\n", w, h, step, i, j, k); fails++; return; }
+                int r = j * 432 + k;            /* row as the engine counts them */
+                int s = (step > 1 ? MLPS_FIRST : 1) + r * step;
+                if (((s & 1) == 1) != ((r & 1) == 0)) { printf("colour order\n"); fails++; return; }
+                if (step > 1 && r < valid + MLPS_MARGIN && (s < -MLPS_HEAD_ROWS || s >= h + MLPS_TAIL_ROWS))
+                    { printf("%dx%d reads row %d\n", w, h, s); fails++; return; }
+                if (k < ya) p += x + (last ? R(0x18) : R(0x20));
+                else p += x + (last ? R(0x28) : R(0x24));
+            }
+        }
+    /* same output buffer with and without the step */
+    void *out = mlpe.out;
+    mlpe_setup_geometry(w, h, bpp, 1, h);
+    if (step > 1 && mlpe.out != out) { printf("output buffer replaced\n"); fails++; }
+    /* output row r shows clip row 1 + r + 13 with every row, FIRST + 3 (r + 13) with the step: the
+     * middle row of the three it stands for */
+    if (step > 1 && (MLPS_FIRST + step * 13) - (1 + 13) != 0) { printf("picture moves\n"); fails++; }
+}
+
+static void test_edges(int w, int h, int bpp)
+{
+    int row = w * bpp / 8, head = MLPS_HEAD_ROWS * row, tail = MLPS_TAIL_ROWS * row, guard = 64;
+    uint8_t *m = malloc(guard + head + h * row + tail + guard), *tmp = malloc(4 * row);
+    uint8_t *f = m + guard + head;
+    memset(m, 0xEE, guard + head + h * row + tail + guard);
+    for (int y = 0; y < h; y++) memset(f + y * row, y & 0x7F, row);
+    for (int pass = 0; pass < 2; pass++) mlps_fill_edges(f, row, h, tmp);
+    for (int y = 0; y < h; y++) if (f[y * row] != (y & 0x7F) || f[y * row + row - 1] != (y & 0x7F)) { printf("frame changed\n"); fails++; break; }
+    for (int i = 0; i < guard; i++) if (m[i] != 0xEE || f[h * row + tail + i] != 0xEE) { printf("written outside\n"); fails++; break; }
+    int valid = (mlps_shown_rows(h) / MLPS_STEP) & ~1;
+    for (int r = 0; r < valid + MLPS_MARGIN; r++)
+    {
+        int s = MLPS_FIRST + MLPS_STEP * r;
+        if (f[s * row] != (mlps_source_row(s, h) & 0x7F) || f[s * row + row - 1] != f[s * row] || ((mlps_source_row(s, h) ^ s) & 1))
+            { printf("edge row %d not filled\n", s); fails++; break; }
+    }
+    free(m); free(tmp);
+}
+
+static void test_step(void)
+{
+    /* clip, screen lines, expected step */
+    static const int c[][4] = {
+        {1736,2214,306,3}, {1736,2928,405,3}, {1736,2214,480,3}, {2520,1080,308,3},
+        {1736,1160,480,1}, {1920,1080,405,1}, {1728,864,360,1}, {1736,2214,1080,1}, {1736,2214,0,1},
+    };
+    for (int i = 0; i < COUNT(c); i++)
+        if (mlps_step(c[i][0], c[i][1], c[i][2]) != c[i][3]) { printf("step of %dx%d on %d lines\n", c[i][0], c[i][1], c[i][2]); fails++; }
+    static const int size[][2] = { {1736,2214}, {1736,2928}, {1736,1844}, {1288,2214}, {2520,1080}, {2520,1418}, {3072,1306} };
+    static const int bpps[] = { 10, 12, 14, 16 };
+    for (int i = 0; i < COUNT(size); i++)
+        for (int b = 0; b < 4; b++)
+        {
+            walk(size[i][0], size[i][1], bpps[b], 1);
+            walk(size[i][0], size[i][1], bpps[b], 3);
+            test_edges(size[i][0], size[i][1], bpps[b]);
+        }
+    printf("row step ok if no message above\n");
+}
+
 int main(void)
 {
+    test_step();
     test_yuv();
     int sizes[][2] = { {1736, 16}, {1280, 12}, {2520, 10}, {64, 6} };
     int bpps[] = { 10, 12, 14, 16 };

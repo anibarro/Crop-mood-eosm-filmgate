@@ -78,6 +78,8 @@ static const struct { uint32_t addr, instr, fnv; } mlpe_fp[] = {
 
 #define MLPE_HL(hi, lo) ((((uint32_t)(hi)) << 16) | ((uint32_t)(lo) & 0xFFFF))
 
+#include "mlp_skip.h"
+
 struct mlpe_state
 {
     int ok;                 /* 1 = usable, -1 = disabled after a failure */
@@ -89,6 +91,12 @@ struct mlpe_state
     int w, h, direct;       /* clip; direct = bit depth the engine reads the frame in place at (0: padded 14-bit copy) */
     uint32_t bad_direct;    /* MLP4g: bit depths whose in-place mode failed (bit n = n bpp) */
     int strips, bands;
+    int step;               /* every step-th row of the clip is developed (mlp_skip.h) */
+    int bad_step;           /* the row step failed: not used again */
+    int shown_rows;         /* rows of the clip in the valid part, 0: valid_h * dec */
+    uint32_t out_size;
+    uint8_t *edge;          /* 4 rows, for mlps_fill_edges */
+    int edge_size;
     int in_w, in_h, in_pitch;
     uint8_t *in;
     uint32_t *out;
@@ -211,19 +219,27 @@ static int mlpe_init(void)
     return 1;
 }
 
-static void mlpe_free_geometry(void)
+static void mlpe_free_lists(void)
 {
     if (mlpe.in)  { fio_free(mlpe.in);  mlpe.in = NULL; }
-    if (mlpe.out) { fio_free(mlpe.out); mlpe.out = NULL; }
     if (mlpe.l8)  { free(mlpe.l8);  mlpe.l8 = NULL; }
     if (mlpe.l28) { free(mlpe.l28); mlpe.l28 = NULL; }
     if (mlpe.l32) { free(mlpe.l32); mlpe.l32 = NULL; }
     mlpe.w = mlpe.h = 0;
 }
 
+static void mlpe_free_geometry(void)
+{
+    mlpe_free_lists();
+    if (mlpe.out) { fio_free(mlpe.out); mlpe.out = NULL; }
+    mlpe.out_size = 0;
+}
+
 static void mlpe_shutdown(void)
 {
     mlpe_free_geometry();
+    if (mlpe.edge) { free(mlpe.edge); mlpe.edge = NULL; mlpe.edge_size = 0; }
+    mlpe.bad_step = 0;
     if (mlpe.rd2) { fio_free(mlpe.rd2); mlpe.rd2 = NULL; }
     if (mlpe_lut) { free(mlpe_lut); mlpe_lut = NULL; mlpe_lut_black = mlpe_lut_white = -1; }
     /* the lock entry is kept by Canon's resource manager; nothing to free here */
@@ -234,8 +250,10 @@ static void mlpe_shutdown(void)
 }
 
 /* tiling for a clip of w x h; returns 0 if it does not fit.
- * direct: no input buffer, Rd1 reads the 14-bit frame (pitch w * 14 / 8) in place */
-static int mlpe_setup_geometry(int w, int h, int direct)
+ * direct: no input buffer, Rd1 reads the 14-bit frame (pitch w * 14 / 8) in place
+ * step: (direct) reads every step-th row, h is what is left then; full_h: rows of the clip.  The output
+ * buffer is always large enough for them, so pausing needs no new one. */
+static int mlpe_setup_geometry(int w, int h, int direct, int step, int full_h)
 {
     /* MLP4g: input bit depth; the unpack block mode C0F08074 uses the same codes as
      * raw_twk's DSUNPACK/PACK16 modes (10: 0x000, 12: 0x010, 14: 0x020, 16: 0x120);
@@ -243,8 +261,8 @@ static int mlpe_setup_geometry(int w, int h, int direct)
     int bpp = direct ? direct : 14;
     int unpack_mode = bpp == 10 ? 0x000 : bpp == 12 ? 0x010 : bpp == 16 ? 0x120 : 0x020;
     int XA = 360 * bpp / 8, XB = 336 * bpp / 8, STEP = 288 * bpp / 8;
-    if (mlpe.w == w && mlpe.h == h && mlpe.direct == direct && mlpe.out) return 1;
-    mlpe_free_geometry();
+    if (mlpe.w == w && mlpe.h == h && mlpe.direct == direct && mlpe.step == step && mlpe.out) return 1;
+    mlpe_free_lists();
 
     /* strips of 288 output px (rounded to nearest), bands of 432 output rows (rounded up) */
     int strips = (w + 143) / 288;
@@ -254,13 +272,17 @@ static int mlpe_setup_geometry(int w, int h, int direct)
     int in_w = MAX(w, 288 * strips + 48);
     in_w = (in_w + 31) & ~31;
     int in_h = MAX(h + 1, MLPE_TILE_OUT_ROWS * bands + (MLPE_TILE_IN_ROWS - MLPE_TILE_OUT_ROWS)) + 2;
-    int pitch = direct ? w * bpp / 8 : in_w * 14 / 8;
+    int pitch = direct ? w * bpp / 8 * step : in_w * 14 / 8;
 
     mlpe.in  = direct ? NULL : fio_malloc(pitch * in_h);
     mlpe.out_w = 288 * strips;
     mlpe.out_h = MLPE_TILE_OUT_ROWS * bands;
     mlpe.out_pitch = MLPE_TILE_OUT_X * strips;
-    mlpe.out = fio_malloc(mlpe.out_pitch * mlpe.out_h);
+    int full_bands = (full_h + 1 + MLPE_TILE_OUT_ROWS - 1) / MLPE_TILE_OUT_ROWS;
+    uint32_t out_size = mlpe.out_pitch * MLPE_TILE_OUT_ROWS * MAX(bands, full_bands);
+    if (mlpe.out && mlpe.out_size != out_size) { fio_free(mlpe.out); mlpe.out = NULL; }
+    if (!mlpe.out) mlpe.out = fio_malloc(out_size);
+    mlpe.out_size = mlpe.out ? out_size : 0;
     mlpe.l8  = mlpe_list_copy((const uint32_t *) MLP3_LIST8_ROM, MLP3_LIST8_PAIRS);
     mlpe.l28 = mlpe_list_copy(mlp3_list28, (COUNT(mlp3_list28) - 1) / 2);
     mlpe.l32 = mlpe_list_copy(mlp3_list32, (COUNT(mlp3_list32) - 1) / 2);
@@ -310,7 +332,7 @@ static int mlpe_setup_geometry(int w, int h, int direct)
     mlpe.args[MLPE_A_RD1_OFF]  = 0;
     mlpe.args[MLPE_A_WR1_ADDR] = (uint32_t) UNCACHEABLE(mlpe.out);
 
-    mlpe.w = w; mlpe.h = h; mlpe.direct = direct;
+    mlpe.w = w; mlpe.h = h; mlpe.direct = direct; mlpe.step = step;
     mlpe.strips = strips; mlpe.bands = bands;
     mlpe.in_w = in_w; mlpe.in_h = in_h; mlpe.in_pitch = pitch;
     return 1;
@@ -574,8 +596,9 @@ static int mlpe_mean_y(int w, int h)
 static int mlpe_check_gain(const void *frame, int w, int h, int black14, int white14, const uint16_t *lut)
 {
     int g = (MLPE_REF_WHITE - black14) * 1000 / (white14 - black14);
-    if (!mlpe_setup_geometry(w, h, 0)) return 0;
+    if (!mlpe_setup_geometry(w, h, 0, 1, h)) return 0;
     mlpe.dec = 1;
+    mlpe.shown_rows = 0;
 
     /* candidates on the uncorrected frame */
     if (!mlpe_fill_input(frame, w, h, 16, NULL)) return 0;
@@ -625,8 +648,10 @@ static int mlpe_hw_gain_ready(int black14, int white14)
     return mlpe.ok > 0 && mlpe_gain_state == 1 && black14 == mlpe_gain_black && white14 == mlpe_gain_white;
 }
 
-/* develop one frame into mlpe.out; returns 1 on success */
-static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int white)
+/* develop one frame into mlpe.out; returns 1 on success
+ * step > 1: every step-th row is enough (only where the frame is read in place, and only with
+ * room around the frame: MLPS_HEAD_ROWS, MLPS_TAIL_ROWS) */
+static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int white, int step)
 {
     if (!mlpe_init()) return 0;
     if (bpp != 10 && bpp != 12 && bpp != 14 && bpp != 16) return 0;
@@ -665,7 +690,16 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
     int dec = (lut && bpp == 16 && (((uintptr_t) frame) & 3) == 0 && w >= 256 && h >= 128) ? 2 : 1;
     int gw = dec == 2 ? (w / 2) & ~7 : w;
     int gh = dec == 2 ? (h / 2) & ~1 : h;
-    if (!mlpe_setup_geometry(gw, gh, direct)) return 0;
+    if (!direct || mlpe.bad_step) step = 1;
+    if (step > 1)
+    {
+        int need = 4 * (w * bpp / 8);
+        if (mlpe.edge && mlpe.edge_size < need) { free(mlpe.edge); mlpe.edge = NULL; }
+        if (!mlpe.edge) { mlpe.edge = malloc(need); mlpe.edge_size = need; }
+        if (!mlpe.edge) step = 1;
+    }
+    if (step > 1) gh = (h / step) & ~1;
+    if (!mlpe_setup_geometry(gw, gh, direct, step, dec == 2 ? gh : h)) return 0;
     mlpe.dec = dec;
 
     if (direct)
@@ -675,6 +709,12 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
          * It reads past the right edge and the last row; those output pixels are not shown. */
         int row = w * bpp / 8;
         mlpe.args[MLPE_A_RD1_ADDR] = (uint32_t) UNCACHEABLE(frame);
+        if (step > 1)
+        {
+            /* starts above the frame, so that the picture stays where the full size one is */
+            mlps_fill_edges((uint8_t *) UNCACHEABLE(frame), row, h, mlpe.edge);
+            mlpe.args[MLPE_A_RD1_ADDR] += (MLPS_FIRST - 1) * row;
+        }
         mlpe.args[MLPE_A_RD1_OFF]  = row + ((row & 3) ? bpp : 0);   /* + 8 px keeps 4-byte alignment */
     }
     else if (dec == 2)
@@ -700,12 +740,23 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
         }
         mlpe.valid_w = MAX(gw - col0 - (MLPE_TILE_IN_XB * 8 / 14 - 288), 64) & ~1;
         mlpe.valid_h = MAX(gh - 1 - (MLPE_TILE_IN_ROWS - MLPE_TILE_OUT_ROWS), 32) & ~1;
+        mlpe.shown_rows = 0;
+        if (step > 1)
+        {
+            mlpe.shown_rows = mlps_shown_rows(h);       /* the same rows as without the step */
+            mlpe.valid_h = (mlpe.shown_rows / step) & ~1;
+        }
     }
 
     int ok = mlpe_run_job();
     if (!ok)
     {
-        if (direct && direct != 14)
+        if (step > 1)
+        {
+            /* the row step does not work: every row again */
+            mlpe.bad_step = 1;
+        }
+        else if (direct && direct != 14)
         {
             /* this in-place mode does not work: use the copy path for this bit depth from now on */
             mlpe.bad_direct |= 1 << direct;

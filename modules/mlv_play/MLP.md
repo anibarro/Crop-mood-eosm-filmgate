@@ -279,3 +279,12 @@ to FilmGate's older core.  Kept from FilmGate's former player, because the camer
 - With little memory the player goes on with two frame buffers instead of three.
 
 Paths above that begin with `modules/raw_video/mlv_play` are `modules/mlv_play` here.
+
+### Fewer rows while playing (mlp_skip.h)
+
+Decoder and develop job share registers and take turns.  Scaled from 1728x864 (decode 20 ms, develop
+13 ms), a 1736x2214 LJ92 frame would need about 51 + 34 ms (estimate, not measured).  The decoder needs the
+whole frame.  The develop job reads it by DMA, so while a clip plays its row step is 3 (odd: the Bayer
+order stays): 738 rows instead of 2214.  Paused: every row.  Used from 1.8 MP, only when at least as many
+rows are left as the picture has lines on screen, not when zoomed in, and only for frames the engine
+reads in place.  If the job times out with the step, it is not used again until the player closes.

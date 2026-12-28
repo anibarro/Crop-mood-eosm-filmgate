@@ -173,6 +173,7 @@ typedef struct
 {
     uint32_t frameSize;
     uint32_t allocSize;
+    uint32_t edgeRoom;      /* bytes free before frameBufferAligned, and some rows behind the frame (mlp_skip.h) */
     uint8_t aspectX;        /* MLP: sensor columns / rows per raw pixel (from RAWC), 1:1 if unknown */
     uint8_t aspectY;
     void *frameBuffer;
@@ -1625,6 +1626,8 @@ static int mlpe_blit_hw(frame_buf_t *buffer, struct vram_info *vram, int y1, int
     int vis_h = MIN(buffer->yRes, mlpe.out_h * d);
     if (d == 2) { vis_w = MIN(vis_w, mlpe.w * 2); vis_h = MIN(vis_h, mlpe.h * 2); }
     if (mlpe.valid_w) { vis_w = MIN(vis_w, mlpe.valid_w * d); vis_h = MIN(vis_h, mlpe.valid_h * d); }
+    int dy = d * mlpe.step;                                     /* rows of the clip per output row */
+    if (mlpe.shown_rows) vis_h = MIN(buffer->yRes, mlpe.shown_rows);
 
     /* where the picture goes on the LCD; x in steps of 16 px (32 bytes) for the DMA */
     int dx0 = COERCE(RAW2LV_X(0), 0, width);
@@ -1636,11 +1639,12 @@ static int mlpe_blit_hw(frame_buf_t *buffer, struct vram_info *vram, int y1, int
     if (dx1 - dx0 < 64 || dy1 - dy0 < 32) return 0;
 
     /* the matching source rectangle in engine output pixels (zoomed in: only part of the frame) */
-    int ow = vis_w / d, oh = vis_h / d;
+    int ow = vis_w / d, oh = vis_h / dy;
+    if (mlpe.step > 1) oh = MIN(oh, mlpe.valid_h);
     int sx0 = (COERCE(LV2RAW_X(dx0), 0, vis_w) / d) & ~15;
     int sx1 = (COERCE(LV2RAW_X(dx1), 0, vis_w) / d) & ~1;
-    int sy0 = COERCE(LV2RAW_Y(dy0), 0, vis_h) / d;
-    int sy1 = COERCE(LV2RAW_Y(dy1), 0, vis_h) / d;
+    int sy0 = COERCE(LV2RAW_Y(dy0), 0, vis_h) / dy;
+    int sy1 = COERCE(LV2RAW_Y(dy1), 0, vis_h) / dy;
 
     /* MLP8: full screen: the whole picture as large as the LCD allows, aspect kept */
     if (mlv_play_fullscreen && !mlv_play_zoom)
@@ -1722,7 +1726,7 @@ static int mlpe_blit(frame_buf_t *buffer)
     static uint32_t last_key = 0;
     static int last_hw = -1;
     if (mlv_play_fullscreen && !mlv_play_zoom && mlv_play_hw_resize) { y1 = 0; y2 = height; }
-    uint32_t layout = (mlv_play_fullscreen << 30) ^ (buffer->xRes << 20) ^ (buffer->yRes << 8) ^ y1 ^ (y2 << 12) ^ lv2raw.sy ^ lv2raw.tx ^ (lv2raw.ty << 4) ^ (mlpe.dec << 28) ^ (mlpe.valid_w << 14) ^ (mlpe.valid_h << 2);
+    uint32_t layout = (mlv_play_fullscreen << 30) ^ (buffer->xRes << 20) ^ (buffer->yRes << 8) ^ y1 ^ (y2 << 12) ^ lv2raw.sy ^ lv2raw.tx ^ (lv2raw.ty << 4) ^ (mlpe.dec << 28) ^ (mlpe.valid_w << 14) ^ ((mlpe.shown_rows ? mlpe.shown_rows : mlpe.valid_h) << 2);
     uint32_t key = (uint32_t) vram->vram ^ layout;
     int clear = (key != last_key);
     last_key = key;
@@ -1759,8 +1763,8 @@ static int mlpe_blit(frame_buf_t *buffer)
     {
         uint32_t *dst_row = (uint32_t *)(vram->vram + y * pitch);
         int yr = LV2RAW_Y(y);
-        if (yr >= 0) yr /= d;
-        if (yr < 0 || yr * d >= buffer->yRes || yr >= mlpe.out_h || (mlpe.valid_h && yr >= mlpe.valid_h))
+        if (yr >= 0) yr /= d * mlpe.step;
+        if (yr < 0 || yr * d * mlpe.step >= buffer->yRes || yr >= mlpe.out_h || (mlpe.valid_h && yr >= mlpe.valid_h))
         {
             if (clear) memset(dst_row, 0, words * 4);
             continue;
@@ -1774,6 +1778,23 @@ static int mlpe_blit(frame_buf_t *buffer)
     }
     sync_caches();
     return 1;
+}
+
+/* row step for this frame: while playing, large clips have rows to spare (mlp_skip.h) */
+static int mlv_play_row_step(frame_buf_t *buffer)
+{
+    if (mlv_play_paused || mlv_play_zoom || !buffer->edgeRoom) return 1;
+    struct vram_info *vram = get_yuv422_vram();
+    if (!vram || vram->width < 2) return 1;
+    int lines = RAW2LV_Y(buffer->yRes) - RAW2LV_Y(0);
+    if (mlv_play_fullscreen)
+    {
+        /* as in mlpe_blit_hw */
+        uint64_t pw = (uint64_t) buffer->xRes * MAX(buffer->aspectX, 1);
+        uint64_t ph = (uint64_t) buffer->yRes * MAX(buffer->aspectY, 1);
+        lines = MAX(lines, (int) MIN(ph * vram->width / pw, (uint64_t) vram->height));
+    }
+    return mlps_step(buffer->xRes, buffer->yRes, lines);
 }
 
 static void mlv_play_render_frame(frame_buf_t *buffer)
@@ -1797,7 +1818,7 @@ static void mlv_play_render_frame(frame_buf_t *buffer)
         int engine_done = 0;
         if (mlv_play_engine && mlpe.ok >= 0)
         {
-            if (mlpe_develop(buffer->frameBufferAligned, buffer->xRes, buffer->yRes, buffer->bitDepth, buffer->blackLevel, buffer->whiteLevel))
+            if (mlpe_develop(buffer->frameBufferAligned, buffer->xRes, buffer->yRes, buffer->bitDepth, buffer->blackLevel, buffer->whiteLevel, mlv_play_row_step(buffer)))
             {
                 engine_done = mlpe_blit(buffer);
             }
@@ -2587,8 +2608,16 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 alloc_size = MAX(alloc_size, (uint32_t) rawi_block.xRes * rawi_block.yRes * 2);
             }
 
+            /* large clips: room for the rows the engine reads above and below the frame */
+            uint32_t edge_room = 0, edge_size = 0;
+            if (rawi_block.xRes * rawi_block.yRes >= MLPS_MIN_PIXELS)
+            {
+                edge_room = (MLPS_HEAD_ROWS * rawi_block.xRes * 2 + 0xFFF) & ~0xFFF;
+                edge_size = edge_room + MLPS_TAIL_ROWS * rawi_block.xRes * 2;
+            }
+
             /* check if the queued buffer has the correct size */
-            if(buffer->frameSize != frame_size || buffer->allocSize < alloc_size)
+            if(buffer->frameSize != frame_size || buffer->allocSize < alloc_size || buffer->edgeRoom != edge_room)
             {
                 /* the first few queued don't have anything allocated, so don't free */
                 if(buffer->frameBuffer)
@@ -2598,17 +2627,18 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 
                 buffer->frameSize = frame_size;
                 buffer->allocSize = alloc_size;
-                buffer->frameBuffer = fio_malloc(alloc_size + 0x1000);
+                buffer->edgeRoom = edge_room;
+                buffer->frameBuffer = fio_malloc(alloc_size + edge_size + 0x1000);
 
                 /* MLP: not enough memory for 16-bit decoder output? use the old size and 14-bit output for this file */
                 if (!buffer->frameBuffer && alloc_size > frame_size * 16 / 14)
                 {
                     alloc_size = frame_size * 16 / 14;
                     buffer->allocSize = alloc_size;
-                    buffer->frameBuffer = fio_malloc(alloc_size + 0x1000);
+                    buffer->frameBuffer = fio_malloc(alloc_size + edge_size + 0x1000);
                     mlp_force_p14 = 1;
                 }
-                buffer->frameBufferAligned = (void *) (((uint32_t)buffer->frameBuffer + 0x1000) & ~0xFFF);
+                buffer->frameBufferAligned = (void *) ((((uint32_t)buffer->frameBuffer + 0x1000) & ~0xFFF) + edge_room);
             }
 
             /* the largest clips (1x3: 1736x2214) may not leave room for a third buffer: two will do */
@@ -3010,6 +3040,8 @@ static void mlv_play_raw(char *filename, FILE **chunk_files, uint32_t chunk_coun
             buffer->frameSize = frame_size;
             buffer->frameBuffer = fio_malloc(buffer->frameSize);
         }
+        buffer->frameBufferAligned = buffer->frameBuffer;
+        buffer->edgeRoom = 0;
 
         if(!buffer->frameBuffer)
         {
@@ -3406,6 +3438,7 @@ static void mlv_play_enter_playback(int start_paused)
         {
             buffer->frameSize = 0;
             buffer->allocSize = 0;
+            buffer->edgeRoom = 0;
             buffer->frameBuffer = NULL;
             
             mlv_play_frame_bufs++;
