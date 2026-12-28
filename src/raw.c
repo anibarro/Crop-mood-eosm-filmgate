@@ -28,6 +28,8 @@
 #include "menu.h"
 
 extern WEAK_FUNC(ret_0) int crop_rec_is_enabled();
+/* a module function: a weak symbol would always be the core's own empty one */
+static int (*crop_rec_apply_sampling)() = MODULE_FUNCTION(crop_rec_apply_sampling);
 #include "edmac-memcpy.h"
 #include "imgconv.h"
 #include "console.h"
@@ -769,7 +771,12 @@ int raw_update_params_work()
     /* photo mode and crop/zoom modes use 1:1 readout */
     /* LiveView uses 3x3 column binning / line skipping on most models */
     /* and 3x5 in 720p */
-    if (!lv || zoom || video_mode_crop)
+    if (lv && crop_rec_apply_sampling())
+    {
+        /* a crop_rec preset is installed: it knows its sampling (never write the x5 guess below, not
+         * even for a moment: a recording may be reading it for its header) */
+    }
+    else if (!lv || zoom || video_mode_crop)
     {
         raw_capture_info.binning_x  = raw_capture_info.binning_y  = 1;
         raw_capture_info.skipping_x = raw_capture_info.skipping_y = 0;

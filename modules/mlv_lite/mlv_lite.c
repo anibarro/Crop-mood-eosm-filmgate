@@ -4266,7 +4266,8 @@ void init_mlv_chunk_headers(struct raw_info * raw_info)
     mlv_set_timestamp((mlv_hdr_t *)&rawc_hdr, mlv_start_timestamp);
     rawc_hdr.blockSize = sizeof(mlv_rawc_hdr_t);
 
-    /* copy all fields from raw_capture_info */
+    /* copy all fields from raw_capture_info (the sampling: always that of the installed preset) */
+    crop_rec_apply_sampling();
     rawc_hdr.sensor_res_x = raw_capture_info.sensor_res_x;
     rawc_hdr.sensor_res_y = raw_capture_info.sensor_res_y;
     rawc_hdr.sensor_crop  = raw_capture_info.sensor_crop;

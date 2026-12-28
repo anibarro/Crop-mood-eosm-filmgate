@@ -9637,52 +9637,47 @@ int raw_lv_settings_still_valid()
     return 1;
 }
 
+/* Pixel binning / line skipping of the installed preset, into raw_capture_info.  Returns 1 if a preset
+ * is installed.  Also called by the raw backend (raw.c), instead of its own guess from the zoom level
+ * (x5 = 1:1), and by mlv_lite right before it writes the clip's RAWC block.  The guess used to stay in
+ * raw_capture_info until raw_info_update_cbr corrected it, on every raw update from any task
+ * (histogram, waveform ...): a recording started in between was labelled 1x1 instead of 3x1, and
+ * was shown squeezed. */
+int crop_rec_apply_sampling()
+{
+    if (!patch_active || (!is_DIGIC_5 && lv_dispsize > 1))
+        return 0;
+
+    int bx, by, sy;
+    switch (crop_preset)
+    {
+        case CROP_PRESET_1X1: bx = 1; by = 1; sy = 0; break;
+        case CROP_PRESET_1X3: bx = 3; by = 1; sy = 0; break;
+        case CROP_PRESET_3X3: bx = 3; by = 1; sy = 2; break;
+        default: return 0;
+    }
+
+    raw_capture_info.binning_x  = bx; raw_capture_info.skipping_x = 0;
+    raw_capture_info.binning_y  = by; raw_capture_info.skipping_y = sy;
+    raw_capture_info.offset_x   = raw_capture_info.offset_y = SHRT_MIN;     /* not implemented yet */
+    return 1;
+}
+
 static unsigned int raw_info_update_cbr(unsigned int unused)
 {
     if (patch_active)
     {
-        /* not implemented yet */
-        raw_capture_info.offset_x = raw_capture_info.offset_y   = SHRT_MIN;
-
         if (!is_DIGIC_5) // needed for 700D and similair models
         {
             if (lv_dispsize > 1)
             {
                 /* raw backend gets it right */
+                raw_capture_info.offset_x = raw_capture_info.offset_y = SHRT_MIN;
                 return 0;
             }
         }
 
-        /* update horizontal pixel binning parameters */
-        switch (crop_preset)
-        {
-            case CROP_PRESET_1X1:
-                raw_capture_info.binning_x    = raw_capture_info.binning_y  = 1;
-                raw_capture_info.skipping_x   = raw_capture_info.skipping_y = 0;
-                break;
-
-            case CROP_PRESET_1X3:
-            case CROP_PRESET_3X3:
-                raw_capture_info.binning_x = 3; raw_capture_info.skipping_x = 0;
-                break;
-        }
-
-        /* update vertical pixel binning / line skipping parameters */
-        switch (crop_preset)
-        {
-            case CROP_PRESET_1X3:
-            case CROP_PRESET_1X1:
-                raw_capture_info.binning_y = 1; raw_capture_info.skipping_y = 0;
-                break;
-
-            case CROP_PRESET_3X3:
-            {
-                int b = 1;
-                int s = 2;
-                raw_capture_info.binning_y = b; raw_capture_info.skipping_y = s;
-                break;
-            }
-        }
+        crop_rec_apply_sampling();
 
         if (is_EOSM)
         {
