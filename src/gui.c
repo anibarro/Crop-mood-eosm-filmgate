@@ -95,6 +95,10 @@ static int handle_buttons(struct event * event)
     extern int ml_started;
     if (!ml_started) return 1;
 
+    /* Photo modes: every button goes to Canon (an ML menu that is still open closes by itself, menu.c) */
+    if (canon_photo_mode() && !gui_menu_shown())
+        return handle_photo_mode_events(event);
+
     /* ML start-up screen still up: ignore MENU (Canon's menu would open under it) */
     extern int boot_logo_is_active(void);
     if (event->param == BGMT_MENU && boot_logo_is_active()) return 0;

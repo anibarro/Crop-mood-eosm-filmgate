@@ -2425,6 +2425,7 @@ static int bv_auto_should_enable()
 {
     if (!bv_auto) return 0;
     if (!lv) return 0;
+    if (!is_movie_mode()) return 0;     /* photo modes: Canon's own exposure and preview */
 
     extern int zoom_auto_exposure;
     if (zoom_auto_exposure && lv_dispsize > 1)

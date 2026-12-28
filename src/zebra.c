@@ -518,6 +518,7 @@ int get_global_draw() // menu setting, or off if
     extern int ml_started;
     if (!ml_started) return 0;
     if (!global_draw) return 0;
+    if (canon_photo_mode()) return 0;   /* photo modes: only Canon's display */
     
     if (PLAY_MODE) return 1; // exception, always draw stuff in play mode
     
@@ -5231,6 +5232,58 @@ void draw_histogram_and_waveform(int allow_play)
 }
 
 
+/* Photo modes: the screen is Canon's.  Called every 100 ms; returns 1 in a photo mode. */
+static int photo_mode_screen_step(void)
+{
+    static int was_photo = 0;
+    static int redraw_at = 0;
+
+    if (!canon_photo_mode())
+    {
+        if (was_photo)
+        {
+            /* back to movie mode: draw everything again */
+            was_photo = 0;
+            #ifdef FEATURE_EXPO_OVERRIDE
+            bv_auto_update();
+            #endif
+            crop_set_dirty(10);
+            lens_display_set_dirty();
+        }
+        return 0;
+    }
+
+    if (ml_shutdown_requested) return 1;
+
+    if (!was_photo)
+    {
+        /* just switched (or started in a photo mode): undo whatever ML did to the screen */
+        was_photo = 1;
+        idle_leave_for_photo_mode();
+        #ifdef FEATURE_EXPO_OVERRIDE
+        bv_auto_update();
+        #endif
+        redraw_at = get_ms_clock() + 700;
+        redraw();
+    }
+
+    if (gui_menu_shown()) return 1;     /* closing by itself */
+
+    /* anything that was still busy switching to its own screen: give it back to Canon */
+    if (canon_gui_front_buffer_disabled())
+    {
+        canon_gui_enable_front_buffer(0);
+        redraw();
+    }
+    else if (redraw_at && (int)(get_ms_clock() - redraw_at) >= 0)
+    {
+        /* once more when Canon has settled in the new mode, for leftovers of ML's drawing */
+        redraw_at = 0;
+        redraw();
+    }
+    return 1;
+}
+
 static void
 clearscreen_task( void* unused )
 {
@@ -5245,6 +5298,8 @@ clearscreen_loop:
         
         /* blink LED if screen is turned off */
         idle_led_blink_step(k);
+
+        if (photo_mode_screen_step()) continue;
 
         if (!lv && !lv_paused) continue;
 

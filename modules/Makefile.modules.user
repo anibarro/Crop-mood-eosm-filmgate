@@ -1,8 +1,10 @@
 # Slim EOS M module set (crop_rec RAW workflow)
 # mlv_lite must build before mlv_play and mlv_snd (checkdep)
+# dual_iso: movie RAW only (mlv_lite tells it when a recording starts); photos stay as Canon takes them
 # file_man: required by mlv_play; File Manager tab hidden in slim UI
 ML_MODULES = \
 	mlv_lite \
+	dual_iso \
 	crop_rec \
 	hdmi_out \
 	mlv_play \

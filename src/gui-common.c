@@ -823,7 +823,7 @@ int handle_other_events(struct event * event)
 #ifdef CONFIG_LVAPP_HACK
 
     unsigned short int lv_refreshing = lv && event->type == 2 && event->param == GMT_LOCAL_DIALOG_REFRESH_LV;
-    unsigned short int should_hide = lv_disp_mode == 0 && get_global_draw_setting() && liveview_display_idle() && lv_dispsize == 1;
+    unsigned short int should_hide = !canon_photo_mode() && lv_disp_mode == 0 && get_global_draw_setting() && liveview_display_idle() && lv_dispsize == 1;
     
     if(lv_refreshing)
     {
@@ -1145,6 +1145,34 @@ int handle_digital_zoom_shortcut(struct event * event)
 static int null_event_handler(struct event * event) { return 1; }
 int handle_module_keys(struct event * event) __attribute__((weak,alias("null_event_handler")));
 int handle_flexinfo_keys(struct event * event) __attribute__((weak,alias("null_event_handler")));
+
+/* Photo modes: no ML shortcuts.  Only the housekeeping that keeps shutdown and power saving right. */
+int handle_photo_mode_events(struct event * event)
+{
+#ifdef FEATURE_POWERSAVE_LIVEVIEW
+    if (event->param == GMT_GUICMD_START_AS_CHECK || 
+        event->param == GMT_GUICMD_OPEN_SLOT_COVER || 
+        event->param == GMT_GUICMD_LOCK_OFF)
+    {
+        pre_shutdown_requested = 4;
+        return 1;
+    }
+#endif
+
+    if (event->param != GMT_OLC_INFO_CHANGED)
+    {
+        if (event->param >= 0) idle_wakeup_reset_counters(event->param);
+        last_time_active = get_seconds_clock();
+    }
+
+    handle_buttons_being_held(event);
+
+#ifdef CONFIG_RESTORE_AFTER_FORMAT
+    /* the choice in Canon's format dialog: keep ML on the card or not */
+    if (handle_keep_ml_after_format_toggle(event) == 0) return 0;
+#endif
+    return 1;
+}
 
 int handle_common_events_by_feature(struct event * event)
 {

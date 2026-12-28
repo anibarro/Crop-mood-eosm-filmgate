@@ -45,5 +45,8 @@ int film_view_redraw(void);
 
 /* after an ML menu closes in LV: keep Canon's overlay (x5 arrows) off */
 void idle_kill_flicker_after_menu();
+
+/* the mode dial was turned to a photo mode: end ML's power saving, give Canon its screen back */
+void idle_leave_for_photo_mode(void);
 void idle_kill_flicker_hold(int ms);
 #endif

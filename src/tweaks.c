@@ -866,6 +866,8 @@ tweak_task( void* unused)
         
         msleep(display_countdown || RECORDING || halfshutter_sticky || dofpreview_sticky ? 50 : 500);
         
+        if (canon_photo_mode()) continue;   /* everything below is for movies (or removed) */
+
         extern void movtweak_step();
         movtweak_step();
 
@@ -4064,6 +4066,7 @@ int display_filter_enabled()
     #ifndef CONFIG_CAN_REDIRECT_DISPLAY_BUFFER
     return 0;
     #endif
+    if (canon_photo_mode()) return 0;
     if (EXT_MONITOR_CONNECTED) return 0; // non-scalable code
     if (!lv) return 0;
     /* Playback owns its YUV renderer and callback chain. LiveView filters must
