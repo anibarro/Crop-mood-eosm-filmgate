@@ -9645,7 +9645,9 @@ int raw_lv_settings_still_valid()
  * was shown squeezed. */
 int crop_rec_apply_sampling()
 {
-    if (!patch_active || (!is_DIGIC_5 && lv_dispsize > 1))
+    /* the same condition as the sensor hooks: at x1, x10 and in photo mode they leave Canon's own readout
+     * alone, and the raw backend knows that one */
+    if (!patch_active || !is_supported_mode() || (!is_DIGIC_5 && lv_dispsize > 1))
         return 0;
 
     int bx, by, sy;
