@@ -584,8 +584,11 @@ static void mlpe_check_gain(const void *frame, int w, int h, int bpp, int black1
     if (!mlpl_can_tell(plain)) goto done;       /* too dark (lens cap, night) */
 
     int best = plain;
-    for (int m = 1; m <= MLPL_METHODS; m++)
+    for (int k = 0; k <= MLPL_METHODS; k++)
     {
+        /* the one that is known to work first; the others only if it does not */
+        int m = k ? k : mlpl_first_guess(g);
+        if (k && m == mlpl_first_guess(g)) continue;
         mlpe_set_tables(m, g);
         if (!mlpe_run_job()) continue;
         mlpe_measure(&c[1]);
@@ -597,6 +600,7 @@ static void mlpe_check_gain(const void *frame, int w, int h, int bpp, int black1
             mlpe_gain_method = m;
             mlpe_gain_state = 1;        /* the closest one is used, even if it is not exact */
         }
+        if (mlpl_same(diff, plain, c[0].mean)) break;
     }
     if (mlpe_gain_state == 1)
     {

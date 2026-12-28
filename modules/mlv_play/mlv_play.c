@@ -58,6 +58,7 @@ extern int task_slots_spare(void);      /* tasks.c: keep room for the camera's o
 #include "mlp_engine.h"
 #include "mlp_resize.h"
 #include "mlp_dbuf.h"
+#include "mlp_dual.h"
 
 /* uncomment for live debug messages */
 
@@ -106,6 +107,14 @@ static CONFIG_INT("play.hw_resize", mlv_play_hw_resize, 1);
 /* MLP7: double buffered LCD. MLP8d: off: the display takes our buffer too late for the
  * callback check, so the first session showed our empty buffer (black video) */
 static CONFIG_INT("play.dbuf3", mlv_play_dbuf, 1);   /* MLP10: on by default (falls back by itself) */
+
+/* the clip that is playing: Dual ISO?  -1 not known yet, 0 no, 1 yes; and is making it smaller by two rows
+ * clean: -1 not known yet, 0 no, 1 / 2 yes, starting at row 0 / 1 */
+static volatile uint32_t mlp_clip = 0;  /* counts the clips; frames of the last one can still be waiting */
+static int mlp_dual = -1;
+static int mlp_dual_half = -1;
+static uint8_t *mlp_mid = NULL;         /* the smaller picture */
+static uint32_t mlp_mid_size = 0;
 
 static void mlp_retry_render_paths(void)
 {
@@ -168,7 +177,8 @@ typedef struct
     char depth_codec[SCREEN_MSG_LEN];
     char lens_model[SCREEN_MSG_LEN];
     char lens_capture[SCREEN_MSG_LEN];
-    char dual_iso[16];      /* empty: a normal clip */
+    uint32_t dual_iso;      /* the clip says so */
+    uint32_t clip;          /* mlp_clip */
 } screen_msg_t;
 
 typedef struct 
@@ -1613,6 +1623,42 @@ static int mlp_render(frame_buf_t *buffer)
     return 1;
 }
 
+/* Dual ISO: two passes of the resizer, see mlp_dual.h.  Returns 1 if the picture was written. */
+static int mlpe_blit_dual(uint8_t *src, int src_pitch, int sw, int sh, uint8_t *dst, int dst_pitch, int dw, int dh)
+{
+    int mid_pitch = dw * 2;
+    uint32_t need = mid_pitch * (sh / 2);
+    if (mlp_mid && mlp_mid_size < need) { fio_free(mlp_mid); mlp_mid = NULL; }
+    if (!mlp_mid)
+    {
+        mlp_mid = fio_malloc(need);
+        mlp_mid_size = mlp_mid ? need : 0;
+        if (!mlp_mid) return 0;
+    }
+
+    if (mlp_dual == 1 && sh / 4 < dh && mlp_dual_half < 0)
+    {
+        /* once per clip: which start row gives a clean picture?  (a few samples of two small pictures) */
+        int noise[2], rows = ((sh - 1) / 2) & ~1;
+        for (int k = 0; k < 2; k++)
+        {
+            if (!mlpr_resize(src + k * src_pitch, src_pitch / 2, sw, rows * 2, mlp_mid, dw, dw, rows)) return 0;
+            noise[k] = mlps_line_noise((const uint8_t *) UNCACHEABLE(mlp_mid), mid_pitch, dw, rows);
+        }
+        int k = noise[1] < noise[0];
+        mlpt_lines[0] = noise[0]; mlpt_lines[1] = noise[1];
+        mlp_dual_half = noise[k] <= 40 ? 1 + k : 0;
+    }
+
+    int n = mlps_combine(sh, dh, mlp_dual_half > 0);
+    int first = n == 2 ? mlp_dual_half - 1 : 0;
+    int rows = ((sh - first) / n) & ~1;
+    if (rows < 16) return 0;
+    mlpt_combine = n;
+    return mlpr_resize(src + first * src_pitch, src_pitch / 2, sw, rows * n, mlp_mid, dw, dw, rows)
+        && mlpr_resize(mlp_mid, dw, dw, rows, dst, dst_pitch / 2, dw, dh);
+}
+
 /* MLP5: engine output -> LCD buffer on Canon's resizer (filtered, no CPU pass).
  * Returns 1 if the resizer wrote the picture. */
 static int mlpe_blit_hw(frame_buf_t *buffer, struct vram_info *vram, int y1, int y2, int clear, uint32_t layout)
@@ -1702,7 +1748,12 @@ static int mlpe_blit_hw(frame_buf_t *buffer, struct vram_info *vram, int y1, int
     uint8_t *src = (uint8_t *) mlpe.out + sy0 * mlpe.out_pitch + sx0 * 2;
     uint8_t *dst = base + dy0 * pitch + dx0 * 2;
     uint32_t t = mlpt_now();
-    int scaled = mlpr_resize(src, mlpe.out_pitch / 2, sx1 - sx0, sy1 - sy0, dst, pitch / 2, dx1 - dx0, dy1 - dy0);
+    int scaled = 0;
+    if ((mlp_dual == 1 || (mlp_dual == -2 && buffer->messages.dual_iso)) && !mlv_play_zoom)
+    {
+        scaled = mlpe_blit_dual(src, mlpe.out_pitch, sx1 - sx0, sy1 - sy0, dst, pitch, dx1 - dx0, dy1 - dy0);
+    }
+    if (!scaled) scaled = mlpr_resize(src, mlpe.out_pitch / 2, sx1 - sx0, sy1 - sy0, dst, pitch / 2, dx1 - dx0, dy1 - dy0);
     mlpt_add(MLPT_SCALE, t);
     if (!scaled)
     {
@@ -1830,6 +1881,22 @@ static int mlv_play_render_frame(frame_buf_t *buffer, frame_buf_t *release)
         int engine_done = 0;
         if (mlv_play_engine && mlpe.ok >= 0)
         {
+            /* once per clip, a few samples of the first frame; again when paused if it was too dark */
+            static uint32_t dual_t = 0, dual_clip = 0;
+            if (dual_clip != buffer->messages.clip)
+            {
+                dual_clip = buffer->messages.clip;
+                mlp_dual = mlp_dual_half = -1;
+            }
+            if (mlp_dual == -1 || (mlp_dual == -2 && mlv_play_paused && get_ms_clock() - dual_t > 500))
+            {
+                int bits16 = buffer->bitDepth == 16 ? 2 : 0;
+                sync_caches();      /* the frame came by DMA */
+                int d = mlps_dual_iso(CACHEABLE(buffer->frameBufferAligned), buffer->bitDepth, buffer->xRes, buffer->yRes,
+                                      buffer->blackLevel >> bits16, (buffer->whiteLevel - buffer->blackLevel) >> bits16);
+                mlp_dual = d < 0 ? -2 : d;
+                dual_t = get_ms_clock();
+            }
             if (mlpe_develop(buffer->frameBufferAligned, buffer->xRes, buffer->yRes, buffer->bitDepth, buffer->blackLevel, buffer->whiteLevel, mlv_play_lines(buffer), buffer->edgeRoom != 0))
             {
                 /* only when the hardware is known to do the rest: the CPU would need the frame */
@@ -1903,18 +1970,19 @@ static void mlp_draw_info(const screen_msg_t *m)
                                  bmp_string_width(FONT_MED, m->depth_codec)), 220, 334);
     int lens_width = width - video_width - 18;
     int stat_y = meta_y + 2 * meta_step + 2;
+    int dual = m->dual_iso || mlp_dual == 1;
     int ph = stat_y + 48;
     if (mlpu_info_shown > ph) bmp_fill(COLOR_EMPTY, 0, ph, 720, mlpu_info_shown - ph);
     mlpu_card(MLPU_SURFACE, 12, 5, 696, ph - 5);
     mlpu_card(MLPU_ACCENT, 24, 15, 70, 24);
     bmp_printf(FONT(FONT_SMALL, COLOR_BLACK, MLPU_ACCENT) | FONT_ALIGN_CENTER, 59, 21, "PAUSED");
-    mlpu_print_clipped(FONT(FONT_MED, COLOR_WHITE, MLPU_SURFACE), 106, 14, m->dual_iso[0] ? 220 : 333, m->topLeft);
-    if (m->dual_iso[0])
+    mlpu_print_clipped(FONT(FONT_MED, COLOR_WHITE, MLPU_SURFACE), 106, 14, dual ? 220 : 333, m->topLeft);
+    if (dual)
     {
         uint32_t font = FONT(FONT_SMALL, COLOR_BLACK, COLOR_WHITE);
-        int x = 106 + MIN(bmp_string_width(FONT_MED, m->topLeft), 220) + 12, w = bmp_string_width(font, m->dual_iso) + 14;
+        int x = 106 + MIN(bmp_string_width(FONT_MED, m->topLeft), 220) + 12, w = bmp_string_width(font, "DUAL ISO") + 14;
         mlpu_card(COLOR_WHITE, x, 17, w, 20);
-        bmp_printf(font, x + 7, 21, "%s", m->dual_iso);
+        bmp_printf(font, x + 7, 21, "DUAL ISO");
     }
     mlpu_print_clipped(FONT(FONT_MONO_20, MLPU_MUTED, MLPU_SURFACE) | FONT_ALIGN_RIGHT, right, 15, 246, m->topRight);
     uint32_t video_font = FONT(FONT_MED, COLOR_WHITE, MLPU_SURFACE);
@@ -2132,6 +2200,8 @@ static void mlv_play_render_task(uint32_t priv)
     mlpd_shutdown();
     mlpe_shutdown();
     mlpr_shutdown();
+    if (mlp_mid) { fio_free(mlp_mid); mlp_mid = NULL; }
+    mlp_mid_size = 0;
     mlv_play_rendering = 0;
 }
 
@@ -2534,6 +2604,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
     /* index building would print on screen */
     mlv_play_clear_screen();
     mlp_retry_render_paths();
+    mlp_clip++;
     
     /* The index is time-sorted: WAVI need not precede the first VIDF. */
     if (mlv_play_sound)
@@ -3171,7 +3242,8 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 mlp_video_info(&buffer->messages, filename, rawi_block.xRes, rawi_block.yRes,
                                fps100, mlpl_real_bits(rawi_block.raw_info.bits_per_pixel, rawi_block.raw_info.black_level,
                                                       rawi_block.raw_info.white_level), main_header.videoClass);
-                if (dual_iso) snprintf(buffer->messages.dual_iso, sizeof(buffer->messages.dual_iso), "DUAL ISO");
+                buffer->messages.dual_iso = dual_iso;
+                buffer->messages.clip = mlp_clip;
                 if (have_lens) mlp_lens_info(&buffer->messages, &lens_block);
                 if (rtci_block.timestamp)
                     snprintf(buffer->messages.topRight, SCREEN_MSG_LEN, "%02d.%02d.%04d  %02d:%02d",
@@ -3277,6 +3349,7 @@ static void mlv_play_raw(char *filename, FILE **chunk_files, uint32_t chunk_coun
 {
     uint32_t fps_timer_started = 0;
     uint32_t chunk_num = 0;
+    mlp_clip++;
     
     /* read footer information and update global variables, will seek automatically */
     if(chunk_count < 1 || !mlv_play_is_raw(chunk_files[chunk_count-1]))
@@ -3437,6 +3510,8 @@ static void mlv_play_raw(char *filename, FILE **chunk_files, uint32_t chunk_coun
 
         /* Legacy RAW has no LENS block, and always stores 14-bit uncompressed frames. */
         mlp_video_info(&buffer->messages, filename, res_x, res_y, fps1000 / 10, 14, MLV_VIDEO_CLASS_RAW);
+        buffer->messages.dual_iso = 0;
+        buffer->messages.clip = mlp_clip;
         snprintf(buffer->messages.lens_capture, SCREEN_MSG_LEN, "Frame %d/%d", i + 1, frame_count - 1);
 
         /* update dimensions */

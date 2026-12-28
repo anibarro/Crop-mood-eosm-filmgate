@@ -10,6 +10,7 @@
 #include "../modules/mlv_play/mlp_render.h"
 #include "../modules/mlv_play/mlp_skip.h"
 #include "../modules/mlv_play/mlp_level.h"
+#include "../modules/mlv_play/mlp_dual.h"
 
 /* as in modules/mlv_rec/mlv.h */
 typedef struct { uint16_t fileNumber; uint8_t empty, frameType; uint64_t frameOffset; } mlv_xref_t;
@@ -287,9 +288,9 @@ static void test_split(void)
         /* the first guess: right in the middle of the picture, and the white balance is kept */
         mlpl_get_split(mlpl_first_guess(g), g, &s);
         double red = mlpl_entry(0x7F0, s.wb, s.max) / 2032., green = mlpl_entry(0x400, s.wb, s.max) / 1024.;
-        double got = mlpl_entry(512, s.shading, s.max) / 512. * green, want = g / 1e3;
-        /* 12 bits hold 16.1x: 0.1 stop less than the oldest 10-bit clips (2870) need */
-        if (got / want < 0.93 || got / want > 1.01) { printf("%d: gain %.2f instead of %.2f\n", whites[i], got, want); fails++; }
+        double got = mlpl_entry(512, s.shading, s.max) / 512. * green * (s.extra ? 2 : 1), want = g / 1e3;
+        /* 12 bits hold 16.0x: 0.1 stop less than the oldest 10-bit clips (2870) need */
+        if (got / want < 0.92 || got / want > 1.01) { printf("%d: gain %.2f instead of %.2f\n", whites[i], got, want); fails++; }
         if (fabs(red / green - 1) > 0.01) { printf("%d: colours change\n", whites[i]); fails++; }
         if (mlpl_get_split(0, g, &s)) { printf("method 0\n"); fails++; }
         if (mlpl_real_bits(14, 2048, whites[i]) != bits[i]) { printf("white %d: wrong depth\n", whites[i]); fails++; }
@@ -445,11 +446,70 @@ static int test_index(void)
     return bad;
 }
 
+/* a scene with texture, a dark and a white part, in one or two exposures (ratio: dark rows) */
+static int dual_of(int bpp, double ratio, int first, double bright, int range)
+{
+    int w = 1736, h = 2214, row = w * bpp / 8;
+    uint32_t *px = calloc(w, 4);
+    uint8_t *f = calloc(h, row + 2);
+    for (int y = 0; y < h; y++)
+    {
+        for (int x = 0; x < w; x++)
+        {
+            double v = bright * (0.02 + 1.3 * x / w) * (1 + 0.5 * sin(y / 9.)) * (y > 1700 ? 0.02 : 1) * (((x ^ y) & 1) ? 1 : 0.6);
+            if ((((y + first) >> 1) & 1)) v *= ratio;
+            px[x] = 2048 + (int) MIN(v * range, range) + rnd() % 9;
+        }
+        if (bpp == 14) pack((uint16_t *)(f + y * row), px, w, 14);
+        else for (int x = 0; x < w; x++) ((uint16_t *)(f + y * row))[x] = px[x] << 2;
+    }
+    int r = mlps_dual_iso(f, bpp, w, h, 2048, range);
+    free(px); free(f);
+    return r;
+}
+
+static void test_dual(void)
+{
+    static const int range[] = { 852, 1692, 3512, 14152 };
+    for (int i = 0; i < 4; i++)
+        for (int b = 14; b <= 16; b += 2)
+        {
+            if (dual_of(b, 1, 0, 0.8, range[i]) != 0) { printf("one exposure taken for two (%d)\n", range[i]); fails++; }
+            if (dual_of(b, 0.125, 0, 0.8, range[i]) != 1 || dual_of(b, 0.25, 2, 1.5, range[i]) != 1
+                || dual_of(b, 0.5, 0, 0.6, range[i]) != 1) { printf("two exposures not seen (%d, %d bit)\n", range[i], b); fails++; }
+            if (dual_of(b, 1, 0, 0, range[i]) != -1) { printf("black frame decided\n"); fails++; }
+        }
+    /* made smaller by 2 or 4 with a scaler that averages: what is left of the lines */
+    for (int step = 1; step <= 3; step += 2)
+    {
+        enum { W = 720, H = 800 };
+        static uint8_t in[H * W * 2], out[H * W * 2];
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) in[(y * W + x) * 2 + 1] = 60 + x / 8 + ((((14 + step * y) >> 1) & 1) ? 60 : 0);
+        int noise[2];
+        for (int first = 0; first < 2; first++)
+        {
+            for (int y = 0; y < H / 2 - 1; y++)
+                for (int x = 0; x < W; x++)
+                    out[(y * W + x) * 2 + 1] = (in[((2 * y + first) * W + x) * 2 + 1] + in[((2 * y + 1 + first) * W + x) * 2 + 1]) / 2;
+            noise[first] = mlps_line_noise(out, W * 2, W, H / 2 - 1);
+        }
+        int good = step == 1 ? 1 : 0;
+        if (noise[good] > 5 || noise[!good] < 400) { printf("step %d: lines %d %d\n", step, noise[0], noise[1]); fails++; }
+        /* by 4 with a scaler that just takes a row */
+        for (int y = 0; y < H / 4; y++) memcpy(out + y * W * 2, in + 4 * y * W * 2, W * 2);
+        if (mlps_line_noise(out, W * 2, W, H / 4) > 5) { printf("lines left with 4 rows\n"); fails++; }
+    }
+    if (mlps_combine(2186, 312, 1) != 4 || mlps_combine(728, 312, 1) != 2 || mlps_combine(728, 312, 0) != 4) { printf("rows to combine\n"); fails++; }
+    printf("dual iso ok if no message above\n");
+}
+
 int main(void)
 {
     test_step();
     test_level();
     fails += test_index();
+    test_dual();
     test_yuv();
     int sizes[][2] = { {1736, 16}, {1280, 12}, {2520, 10}, {64, 6} };
     int bpps[] = { 10, 12, 14, 16 };

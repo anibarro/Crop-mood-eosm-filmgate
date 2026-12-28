@@ -344,8 +344,17 @@ Large clips no longer ask for a third frame buffer: 14.3 fps with two, 14.4 with
 
 ### 10-bit clips: 16x within 12 bits
 
-On the camera none of the splits was better than no gain for 10-bit clips (white 2900, 16.6x): differences
-1519 without, 1625 / 2597 / 1888 with 1..3.  The entries went over 4095, and seem to wrap.  Now they are
-limited, and shading 8x with white balance 2x gives 16x.  All splits are tried and the closest is used.
+On the camera none of the first splits was better than no gain for 10-bit clips (white 2900, 16.6x): the
+entries went over 4095, and seem to wrap.  Now they are limited.  Measured differences: 1509 without gain, 454
+shading up to its limit, 4300 with white balance 2x, 21 with one stop from C0F0E0F8 and the rest from the
+shading.  That one is tried first, the others only if it does not match.
 Clipped areas are pink when the gain is too small, as they do not reach the level where all colours clip.
 The info panel shows the depth the clip was recorded with (from its white level), not the 14 bits of the container.
+
+### Dual ISO clips: no lines
+
+The exposure changes every two rows, and scaling to the screen in one step left lines.  `mlp_dual.h`: the
+picture is first made smaller by 4 (or 2) rows on the resizer, then scaled.  Two passes of the resizer, no
+work per frame on the CPU.  Dual ISO is seen in the first frame (a few samples), as the DISO block of clips
+recorded before December 2026 has a time after the last frame.  Zoomed in, the rows are shown as they are.
+Third diagnostic line: `dual /N` rows combined, `lines` what is left with two rows (from row 0, from row 1).

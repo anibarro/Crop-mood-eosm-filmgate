@@ -21,7 +21,8 @@
 /* Seen on the camera (10-bit clips, 16.6x): shading 16.6x gave a picture darker than none, and so did 2x white
  * balance with 8.3x shading, whose entries go just over 4095.  So the values seem to have 12 bits and wrap
  * around.  The tables start at 512 (shading, 1.0) and up to 2032 (white balance, red), so within 12 bits
- * 8 x 2 = 16 is possible: enough. */
+ * 8 x 2 = 16 seemed possible, but the white balance does not take 2x: difference 4300 (none: 1509).  What
+ * works is one stop from C0F0E0F8 and the rest from the shading: 21, as good as exact. */
 
 #define MLPL_METHODS 7
 
@@ -29,7 +30,7 @@ struct mlpl_split
 {
     int shading, wb;        /* gains x1000 */
     int max;                /* largest table entry */
-    int extra;              /* 1, 2: one stop more from a value whose meaning is a guess (mlpe_set_tables) */
+    int extra;              /* 1: C0F0E0F8, one stop more; 2: a guess, no good on the camera */
 };
 
 /* method 1..MLPL_METHODS; 0: no gain */
@@ -59,7 +60,7 @@ static inline int mlpl_get_split(int method, int gain, struct mlpl_split *s)
 /* until the check has an answer */
 static inline int mlpl_first_guess(int gain)
 {
-    return gain < 3580 ? 1 : 2;         /* the largest shading entry is 1141 */
+    return gain < 3580 ? 1 : 6;         /* the largest shading entry is 1141; 6: exact on the camera (10-bit) */
 }
 
 /* a table entry never wraps: too little gain in the corners is better than a black hole */
