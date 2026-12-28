@@ -298,3 +298,12 @@ with new levels, up to five ways to split it between the shading table (C0F08D1C
 matches is used, else the closest: playback never falls back to the CPU for this.  A frame too dark to tell
 gives a guess; the check is repeated on a later paused frame or the next clip.  The register widths are not
 known, so whether 15x can be reached exactly has to be seen on the camera.
+
+### Timings (mlp_stat.h)
+
+Shown under the clip details when paused: averages in ms over the last stretch of playback.
+`fps` shown; `read` card; `dec` decoder and its wait for the hardware; `wait` reader without a free buffer;
+bits per pixel; `task` if the decoder has its own task; frame buffers.  `row/3` every third row; `eng` develop
+and its wait for the hardware; `scale` resizer; `flip` waiting for the display; `all` the whole frame in the
+render task.  `err`: hardware busy, lock not free, job timeout, no memory, resizer refused, frames drawn by
+the CPU.

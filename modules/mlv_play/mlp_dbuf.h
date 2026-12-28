@@ -102,7 +102,9 @@ static int mlpd_set(uint32_t addr)
 static int mlpd_wait(void)
 {
     if (!mlpd.pending) return 1;
+    uint32_t t = mlpt_now();
     int r = take_semaphore(mlpd.sem, 200);
+    mlpt_add(MLPT_FLIP, t);
     if (r != 0)
     {
         return 0;

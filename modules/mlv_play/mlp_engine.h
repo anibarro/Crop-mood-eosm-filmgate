@@ -78,6 +78,7 @@ static const struct { uint32_t addr, instr, fnv; } mlpe_fp[] = {
 
 #define MLPE_HL(hi, lo) ((((uint32_t)(hi)) << 16) | ((uint32_t)(lo) & 0xFFFF))
 
+#include "mlp_stat.h"
 #include "mlp_skip.h"
 #include "mlp_level.h"
 
@@ -251,9 +252,8 @@ static void mlpe_shutdown(void)
 
 /* tiling for a clip of w x h; returns 0 if it does not fit.
  * direct: no input buffer, Rd1 reads the 14-bit frame (pitch w * 14 / 8) in place
- * step: (direct) reads every step-th row, h is what is left then; full_h: rows of the clip.  The output
- * buffer is always large enough for them, so pausing needs no new one. */
-static int mlpe_setup_geometry(int w, int h, int direct, int step, int full_h)
+ * step: (direct) reads every step-th row, h is what is left then */
+static int mlpe_setup_geometry(int w, int h, int direct, int step)
 {
     /* MLP4g: input bit depth; the unpack block mode C0F08074 uses the same codes as
      * raw_twk's DSUNPACK/PACK16 modes (10: 0x000, 12: 0x010, 14: 0x020, 16: 0x120);
@@ -278,8 +278,7 @@ static int mlpe_setup_geometry(int w, int h, int direct, int step, int full_h)
     mlpe.out_w = 288 * strips;
     mlpe.out_h = MLPE_TILE_OUT_ROWS * bands;
     mlpe.out_pitch = MLPE_TILE_OUT_X * strips;
-    int full_bands = (full_h + 1 + MLPE_TILE_OUT_ROWS - 1) / MLPE_TILE_OUT_ROWS;
-    uint32_t out_size = mlpe.out_pitch * MLPE_TILE_OUT_ROWS * MAX(bands, full_bands);
+    uint32_t out_size = mlpe.out_pitch * mlpe.out_h;
     if (mlpe.out && mlpe.out_size != out_size) { fio_free(mlpe.out); mlpe.out = NULL; }
     if (!mlpe.out) mlpe.out = fio_malloc(out_size);
     mlpe.out_size = mlpe.out ? out_size : 0;
@@ -424,7 +423,7 @@ static int mlpe_small_input(const void *frame, int w, int h, int bpp, const uint
     int gw = (w / 2) & ~7, gh = (h / (2 * step)) & ~1;
     if (setup)
     {
-        if (!mlpe_setup_geometry(gw, gh, 0, step, gh)) return 0;
+        if (!mlpe_setup_geometry(gw, gh, 0, step)) return 0;
         mlpe.valid_h = (mlps_shown_rows(h) / (2 * step)) & ~1;
         mlpe.valid_w = MAX((w - 48) / 2, 64) & ~1;
     }
@@ -436,6 +435,9 @@ static int mlpe_small_input(const void *frame, int w, int h, int bpp, const uint
 }
 
 /* one develop job; returns 1 when Write1 completed */
+static int mlpe_job_fast = 0;            /* a short job: wait for it without sleeping */
+static int mlpe_job_error = 0;           /* 1: not started (hardware busy), 2: did not finish */
+
 static int mlpe_run_job(void)
 {
     int  (*lock)(void *)       = (void *) MLPE_FOD_LOCK;
@@ -445,19 +447,26 @@ static int mlpe_run_job(void)
     void (*stop)(void *)       = (void *) MLPE_FOD_STOP;
     void (*unreg)(int)         = (void *) MLPE_FOD_UNREG_CBR;
 
+    mlpe_job_error = 1;
     if (MEM(MLPE_FOD_STATE) != 0)
     {
+        mlpt_fail(MLPX_BUSY);
         return 0;   /* a Canon job is running */
     }
+    uint32_t t = mlpt_now();
     if (mlp_hw_sem && take_semaphore(mlp_hw_sem, 500) != 0)
     {
+        mlpt_fail(MLPX_LOCK);
         return 0;
     }
+    mlpt_add(MLPT_LOCK, t);
+    t = mlpt_now();
     for (int i = 0; i < 7; i++) unreg(i);
 
     if (lock(mlpe.lock) & 1)
     {
         if (mlp_hw_sem) give_semaphore(mlp_hw_sem);
+        mlpt_fail(MLPX_BUSY);
         return 0;
     }
     configure(mlpe.args);
@@ -479,8 +488,9 @@ static int mlpe_run_job(void)
     /* 1728x864 took 13.4 ms on camera; give it 300 ms */
     int done = 0;
     /* MLP4e: sleep through most of the job (~13 ms) so the reader task gets the CPU,
-     * then poll; msleep has a 10 ms tick */
-    msleep(10);
+     * then poll; msleep has a 10 ms tick, so it can take 20: too long for a short job, which keeps
+     * the decoder waiting.  The reader and the decoder run above this task anyway. */
+    if (!mlpe_job_fast) msleep(10);
     while (get_us_clock() - t0 < 300000)
     {
         if (edmac_get_state(0x14) != 1) { done = 1; break; }
@@ -490,6 +500,9 @@ static int mlpe_run_job(void)
     engio_write(old_path);
     release(mlpe.lock);
     if (mlp_hw_sem) give_semaphore(mlp_hw_sem);
+    mlpt_add(MLPT_DEVELOP, t);
+    if (!done) mlpt_fail(MLPX_TIMEOUT);
+    mlpe_job_error = done ? 0 : 2;
     return done;
 }
 
@@ -603,7 +616,11 @@ static int mlpe_job_done(int ok, int direct, int step)
 {
     if (!ok)
     {
-        if (step > 1)
+        if (mlpe_job_error == 1)
+        {
+            /* the hardware was busy: says nothing about this way of reading the frame */
+        }
+        else if (step > 1)
         {
             /* the row step does not work: every row again */
             mlpe.bad_step = 1;
@@ -670,6 +687,11 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
     if (!direct && bpp == 10) return 0;
 
     int step = direct && room && !mlpe.bad_step ? mlps_step(w, h, lines) : 1;
+    if (step == 1 && direct && !mlpe_setup_geometry(w, h, direct, 1) && room && !mlpe.bad_step)
+    {
+        /* no memory for the whole picture (9 MB for 1736x2214): a third of the rows needs a third */
+        step = MLPS_STEP;
+    }
     if (step > 1)
     {
         int need = 4 * (w * bpp / 8);
@@ -678,7 +700,12 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
         if (!mlpe.edge) step = 1;
     }
     int gw = w, gh = step > 1 ? (h / step) & ~1 : h;
-    if (!mlpe_setup_geometry(gw, gh, direct, step, h)) return 0;
+    if (!mlpe_setup_geometry(gw, gh, direct, step))
+    {
+        mlpt_fail(MLPX_MEMORY);
+        return 0;
+    }
+    mlpe_job_fast = gw * gh < 1600000;
     mlpe.dec = 1;
 
     if (direct)

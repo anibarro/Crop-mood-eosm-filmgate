@@ -192,7 +192,7 @@ static void walk(int w, int h, int bpp, int step)
 {
     int gh = step > 1 ? (h / step) & ~1 : h;
     int row = w * bpp / 8;
-    if (!mlpe_setup_geometry(w, gh, bpp, step, h)) { printf("geometry %dx%d refused\n", w, h); fails++; return; }
+    if (!mlpe_setup_geometry(w, gh, bpp, step)) { printf("geometry %dx%d refused\n", w, h); fails++; return; }
 #define R(o) ((int32_t) regs[(o) / 4])
     int xn = R(0x0C) & 0xFFFF, yn = (uint32_t) R(0x0C) >> 16;
     int xb = R(0x10) & 0xFFFF, xa = R(0x14) & 0xFFFF, ya = (uint32_t) R(0x14) >> 16;
@@ -216,10 +216,6 @@ static void walk(int w, int h, int bpp, int step)
                 else p += x + (last ? R(0x28) : R(0x24));
             }
         }
-    /* same output buffer with and without the step */
-    void *out = mlpe.out;
-    mlpe_setup_geometry(w, h, bpp, 1, h);
-    if (step > 1 && mlpe.out != out) { printf("output buffer replaced\n"); fails++; }
     /* output row r shows clip row 1 + r + 13 with every row, FIRST + 3 (r + 13) with the step: the
      * middle row of the three it stands for */
     if (step > 1 && (MLPS_FIRST + step * 13) - (1 + 13) != 0) { printf("picture moves\n"); fails++; }
@@ -300,7 +296,7 @@ static void test_half(int w, int h, int bpp)
     }
     /* sizes as in mlpe_small_input */
     int gw = (w / 2) & ~7, gh = (h / (2 * step)) & ~1;
-    if (!mlpe_setup_geometry(gw, gh, 0, step, gh)) { printf("small geometry refused\n"); fails++; return; }
+    if (!mlpe_setup_geometry(gw, gh, 0, step)) { printf("small geometry refused\n"); fails++; return; }
     int valid_h = (mlps_shown_rows(h) / (2 * step)) & ~1, valid_w = ((w - 48) / 2) & ~1;
     int rows = MIN(valid_h + MLPS_MARGIN + 2, mlpe.in_h - 1), blocks = MIN((valid_w + 48 + 7) / 8, mlpe.in_w / 8);
     if (valid_h > mlpe.out_h || rows < valid_h + MLPS_MARGIN + 1 || blocks * 8 < MIN(valid_w, mlpe.out_w) + 48)
