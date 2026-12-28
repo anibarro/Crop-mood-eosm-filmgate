@@ -321,3 +321,13 @@ index gives the length.  The two compressed buffers have the size of the clip's 
 frames for the engine 14 bits per pixel, which should leave room for the third frame buffer.  If the engine
 then has no room for the full picture on pause, the next frame's buffer is given up until playback goes on;
 if it has none while playing, the third buffer goes.
+
+### Frame buffers
+
+With the reads above: 8.9 and 11.1 fps in two runs; still two frame buffers, the
+third does not fit, and the reader waited 44 ms per frame for one.  A frame buffer was held from the card read
+until the picture was on the display.  Now the decoder takes it when it starts (`mlp_dec_get_buffer`), and the
+render task gives it back as soon as the engine has read it, before the scaling.  Two compressed and two frame
+buffers then keep the card and the decoder/engine busy at the same time; the limit is decode + develop
+(53 + 15 ms, one piece of hardware).  `wait` is now the decoder without a free buffer, `slot` the reader
+without a free compressed one: a high `slot` is normal, the decoder is the slower side.

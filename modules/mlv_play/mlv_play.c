@@ -1804,8 +1804,12 @@ static int mlv_play_lines(frame_buf_t *buffer)
     return MAX(lines, 1);
 }
 
-static void mlv_play_render_frame(frame_buf_t *buffer)
+/* release: the same frame in its queue buffer (buffer is a copy of the description then).  It goes back to
+ * the reader as soon as the engine has read it, so the next decode overlaps with the scaling.
+ * Returns 1 if that was done. */
+static int mlv_play_render_frame(frame_buf_t *buffer, frame_buf_t *release)
 {
+    int released = 0;
     raw_info.buffer = buffer->frameBufferAligned;
     raw_info.bits_per_pixel = buffer->bitDepth;
     raw_info.black_level = buffer->blackLevel;
@@ -1827,11 +1831,17 @@ static void mlv_play_render_frame(frame_buf_t *buffer)
         {
             if (mlpe_develop(buffer->frameBufferAligned, buffer->xRes, buffer->yRes, buffer->bitDepth, buffer->blackLevel, buffer->whiteLevel, mlv_play_lines(buffer), buffer->edgeRoom != 0))
             {
+                /* only when the hardware is known to do the rest: the CPU would need the frame */
+                if (release && mlv_play_hw_resize && mlpr.ok > 0 && !mlpe_short)
+                {
+                    msg_queue_post(mlv_play_queue_empty, (uint32_t) release);
+                    released = 1;
+                }
                 engine_done = mlpe_blit(buffer);
             }
         }
 
-        if (!engine_done)
+        if (!engine_done && !released)
         {
             mlpt_fail(MLPX_CPU);
             mlpd_stop();
@@ -1842,6 +1852,7 @@ static void mlv_play_render_frame(frame_buf_t *buffer)
             }
         }
     }
+    return released;
 }
 
 /* Keep recording settings separate, rather than wrapping concatenated text. */
@@ -1961,6 +1972,7 @@ static void mlv_play_empty_buffer(frame_buf_t *buffer)
 
 static void mlv_play_render_task(uint32_t priv)
 {
+    static frame_buf_t shown;              /* description of the frame being drawn */
     frame_buf_t *spare = NULL;             /* given up while paused, so that the full picture fits */
     frame_buf_t *buffer_paused = NULL;
     frame_buf_t *paused_shown = NULL;      /* MLP10d: buffer_paused is on screen */
@@ -2014,7 +2026,7 @@ static void mlv_play_render_task(uint32_t priv)
             {
                 mlpu_video_dirty = 0;
                 mlpe_short = 0;
-                mlv_play_render_frame(buffer_paused);
+                mlv_play_render_frame(buffer_paused, NULL);
                 mlpu_publish(buffer_paused);
                 paused_shown = buffer_paused;
                 paused_t = get_ms_clock();
@@ -2075,15 +2087,18 @@ static void mlv_play_render_task(uint32_t priv)
 
         uint32_t t = mlpt_now();
         mlpe_short = 0;
-        mlv_play_render_frame(buffer);
+        shown = *buffer;
+        int released = mlv_play_render_frame(&shown, buffer);
         mlpt_add(MLPT_FRAME, t);
-        mlpt_frame(1, mlpe.step, buffer->bitDepth);
-        mlpu_publish(buffer);
+        mlpt_frame(1, mlpe.step, shown.bitDepth);
+        mlpu_publish(&shown);
         mlv_play_uncover();
 
         /* the engine's picture is small again: the reader can have this one back */
         if (spare) msg_queue_post(mlv_play_queue_empty, (uint32_t) spare);
         spare = NULL;
+
+        if (released) continue;
 
         /* the third frame buffer took the engine's memory: do without it */
         if (mlpe_short && mlv_play_frame_bufs > 2)
@@ -2236,7 +2251,9 @@ static void mlv_play_start_fps_timer(uint32_t fps_nom, uint32_t fps_denom)
  * decoder has finished with it. Frames reach the render queue in order (one decoder task). */
 struct mlp_dec_job
 {
-    frame_buf_t *buffer;
+    frame_buf_t *buffer;        /* NULL: take a free one when decoding starts, for the frame described in meta */
+    frame_buf_t meta;
+    uint32_t alloc_size, alloc_min, edge_size;
     struct memSuite *suite;
     int slot, out_bpp, xres, yres, bpp_in, black, white;
 };
@@ -2244,6 +2261,86 @@ static struct mlp_dec_job mlp_dec_jobs[2];
 static struct msg_queue *mlp_dec_queue = NULL;
 static struct semaphore *mlp_dec_slot_sem[2] = { NULL, NULL };
 static volatile int mlp_dec_task_state = 0;   /* 0 none, 1 running, 2 finished */
+
+static volatile int mlp_dec_in_hw = 0;        /* in Canon's decoder: must not take long */
+static volatile int mlp_dec_quit = 0;
+static volatile int mlp_dec_nomem = 0;
+static volatile int mlp_dec_p14 = 0;          /* no room for 16 bits per pixel in this clip */
+
+/* picture memory for a frame.  0: none left, 1: ok, 2: only enough for 14 bits per pixel */
+static int mlp_fit_buffer(frame_buf_t *buffer, uint32_t frame_size, uint32_t alloc_size, uint32_t alloc_min,
+                          uint32_t edge_room, uint32_t edge_size)
+{
+    int res = 1;
+    if (buffer->frameBuffer && buffer->frameSize == frame_size && buffer->allocSize >= alloc_size && buffer->edgeRoom == edge_room)
+    {
+        return 1;
+    }
+    /* the first few queued don't have anything allocated, so don't free */
+    if (buffer->frameBuffer) fio_free(buffer->frameBuffer);
+
+    buffer->frameSize = frame_size;
+    buffer->allocSize = alloc_size;
+    buffer->edgeRoom = edge_room;
+    buffer->frameBuffer = fio_malloc(alloc_size + edge_size + 0x1000);
+
+    /* MLP: not enough memory for 16-bit decoder output? use the old size and 14-bit output */
+    if (!buffer->frameBuffer && alloc_size > alloc_min)
+    {
+        alloc_size = alloc_min;
+        buffer->allocSize = alloc_size;
+        buffer->frameBuffer = fio_malloc(alloc_size + edge_size + 0x1000);
+        res = 2;
+    }
+    if (!buffer->frameBuffer)
+    {
+        buffer->frameSize = buffer->allocSize = 0;
+        return 0;
+    }
+    buffer->frameBufferAligned = (void *) ((((uint32_t)buffer->frameBuffer + 0x1000) & ~0xFFF) + edge_room);
+    return res;
+}
+
+/* a free frame buffer with the job's description; NULL if the frame is not wanted any more */
+static frame_buf_t *mlp_dec_get_buffer(struct mlp_dec_job *j)
+{
+    frame_buf_t *b = NULL;
+    int quit_wait = 0;
+    while (1)
+    {
+        /* paused: all buffers are held, until playback goes on or a seek makes this frame obsolete */
+        if (mlv_play_should_stop() || j->meta.seekGen != mlv_play_seek_gen) return NULL;
+        if (mlp_dec_quit && ++quit_wait > 10) return NULL;
+        if (msg_queue_receive(mlv_play_queue_empty, &b, 100)) continue;
+
+        int fit = mlp_fit_buffer(b, j->meta.frameSize, j->alloc_size, j->alloc_min, j->meta.edgeRoom, j->edge_size);
+        if (fit)
+        {
+            if (fit == 2) mlp_dec_p14 = 1;
+            if (b->allocSize < (uint32_t) j->xres * j->yres * j->out_bpp / 8) j->out_bpp = 14;
+            break;
+        }
+        /* the largest clips may not leave room for a third buffer: two will do */
+        if (mlv_play_frame_bufs > 2)
+        {
+            mlv_play_frame_bufs--;
+            free(b);
+            continue;
+        }
+        msg_queue_post(mlv_play_queue_empty, (uint32_t) b);
+        mlp_dec_nomem = 1;
+        return NULL;
+    }
+
+    frame_buf_t own = *b;
+    *b = j->meta;
+    b->frameSize = own.frameSize;
+    b->allocSize = own.allocSize;
+    b->edgeRoom = own.edgeRoom;
+    b->frameBuffer = own.frameBuffer;
+    b->frameBufferAligned = own.frameBufferAligned;
+    return b;
+}
 
 static void mlp_dec_post_render(frame_buf_t *buffer)
 {
@@ -2278,16 +2375,30 @@ static void mlp_dec_task(void *unused)
             continue;
         }
         if (msg == 0 || msg > 2) break;     /* 0: quit */
-        struct mlp_dec_job job = mlp_dec_jobs[msg - 1];   /* copy: the reader refills the slot once it is given back */
+        static struct mlp_dec_job job;
+        job = mlp_dec_jobs[msg - 1];   /* copy: the reader refills the slot once it is given back */
         struct mlp_dec_job *j = &job;
         frame_buf_t *buffer = j->buffer;
+        uint32_t t = mlpt_now();
+        if (!buffer)
+        {
+            buffer = mlp_dec_get_buffer(j);
+            mlpt_add(MLPT_FREE, t);
+            if (!buffer)
+            {
+                give_semaphore(mlp_dec_slot_sem[j->slot]);
+                continue;
+            }
+        }
 
         /* MLP5b: not while the engine job runs (shared C0F37xxx block) */
-        uint32_t t = mlpt_now();
+        t = mlpt_now();
         int hw_locked = mlp_hw_sem && take_semaphore(mlp_hw_sem, 1000) == 0;
         mlpt_add(MLPT_DECLOCK, t);
         t = mlpt_now();
+        mlp_dec_in_hw = 1;
         lossless_decompress_raw(j->suite, buffer->frameBufferAligned, j->xres, j->yres, j->out_bpp);
+        mlp_dec_in_hw = 0;
         mlpt_add(MLPT_DECODE, t);
         if (hw_locked) give_semaphore(mlp_hw_sem);
         give_semaphore(mlp_dec_slot_sem[j->slot]);
@@ -2326,6 +2437,7 @@ static int mlp_dec_start(void)
     /* empty the queue (left over from a stopped file) */
     uint32_t m;
     while (!msg_queue_receive(mlp_dec_queue, &m, 1));
+    mlp_dec_quit = mlp_dec_p14 = mlp_dec_nomem = mlp_dec_in_hw = 0;
     mlp_dec_task_state = 1;
     /* MLP6b: Canon's decoder calls need a real stack (0x1000 was too small) */
     task_create("mlp_dec_task", 0x1d, 0x4000, mlp_dec_task, NULL);
@@ -2342,6 +2454,7 @@ static int mlp_dec_start(void)
 static void mlp_dec_stop(void)
 {
     if (mlp_dec_task_state != 3) { mlp_dec_task_state = 0; return; }
+    mlp_dec_quit = 1;
     msg_queue_post(mlp_dec_queue, 0);
     for (int i = 0; i < 300 && mlp_dec_task_state == 3; i++) msleep(10);
     if (mlp_dec_task_state == 3) mlp_dec_broken = 1;
@@ -2682,13 +2795,50 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
         
             frame_buf_t *buffer = NULL;
             
+            /* frames read in one go into a compressed buffer need no frame buffer yet: the decoder takes
+             * one when it gets there, so a read never waits for the display */
+            int late = whole && mlp_async;
+            if (mlp_async && mlp_dec_p14) mlp_force_p14 = 1;
+            if (late)
+            {
+                int got = 0, stuck = 0;
+                uint32_t t_slot = mlpt_now();
+                while (!(got = !take_semaphore(mlp_dec_slot_sem[mlp_slot], 100)) && !mlv_play_should_stop()
+                       && !mlv_play_seek_frame && !mlv_play_seek_req && !mlp_dec_nomem)
+                {
+                    stuck = mlp_dec_in_hw ? stuck + 1 : 0;
+                    if (stuck >= 30) break;
+                }
+                mlpt_add(MLPT_SLOT, t_slot);
+                if (stuck >= 30)
+                {
+                    /* MLP6b: the decoder stopped working: end this clip, decode in the reader from now on */
+                    mlp_dec_broken = 1;
+                    break;
+                }
+                if (mlv_play_should_stop() || mlp_dec_nomem)
+                {
+                    if (got) give_semaphore(mlp_dec_slot_sem[mlp_slot]);
+                    if (mlp_dec_nomem)
+                    {
+                        bmp_printf(FONT_MED, 30, 400, "allocation failed");
+                        beep();
+                        msleep(1000);
+                    }
+                    break;
+                }
+                if (!got) continue;     /* a seek */
+                buffer = &mlp_dec_jobs[mlp_slot].meta;
+                memset(buffer, 0, sizeof(*buffer));
+            }
+
             /* now get a buffer from the queue */
-            int mlp_got = 0;
+            int mlp_got = late;
             uint32_t t_free = mlpt_now();
-            while (!(mlp_got = !msg_queue_receive(mlv_play_queue_empty, &buffer, 100)) && !mlv_play_should_stop()
+            while (!mlp_got && !(mlp_got = !msg_queue_receive(mlv_play_queue_empty, &buffer, 100)) && !mlv_play_should_stop()
                    && !mlv_play_seek_frame && !mlv_play_seek_req);
 
-            mlpt_add(MLPT_FREE, t_free);
+            if (!late) mlpt_add(MLPT_FREE, t_free);
 
             /* MLP9d: paused (all buffers held): a seek must not wait for a free buffer */
             if (!mlp_got && !mlv_play_should_stop())
@@ -2699,7 +2849,8 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             if (mlv_play_should_stop())
             {
                 /* if we also got a buffer, play nicely and give it back */
-                if(buffer)
+                if (late) give_semaphore(mlp_dec_slot_sem[mlp_slot]);
+                else if(buffer)
                 {
                     msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
                 }
@@ -2722,6 +2873,14 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 alloc_size = MAX(frame_size, (uint32_t) rawi_block.xRes * rawi_block.yRes * 14 / 8);
             }
 
+            /* what is enough for the decoder's 14-bit output, if there is no memory for more */
+            uint32_t alloc_min = alloc_size;
+            if ((main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) && !raw_twk_available())
+            {
+                alloc_min = MIN(alloc_size, MAX(frame_size, (uint32_t) rawi_block.xRes * rawi_block.yRes * 14 / 8));
+                if (mlp_force_p14) alloc_size = alloc_min;
+            }
+
             /* large clips: room for the rows the engine reads above and below the frame */
             uint32_t edge_room = 0, edge_size = 0;
             if (rawi_block.xRes * rawi_block.yRes >= MLPS_MIN_PIXELS)
@@ -2730,43 +2889,30 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 edge_size = edge_room + MLPS_TAIL_ROWS * rawi_block.xRes * 2;
             }
 
-            /* check if the queued buffer has the correct size */
-            if(buffer->frameSize != frame_size || buffer->allocSize < alloc_size || buffer->edgeRoom != edge_room)
+            int fit = 1;
+            if (late)
             {
-                /* the first few queued don't have anything allocated, so don't free */
-                if(buffer->frameBuffer)
-                {
-                    fio_free(buffer->frameBuffer);
-                }
-                
+                /* what the decoder needs to know to get a buffer */
                 buffer->frameSize = frame_size;
-                buffer->allocSize = alloc_size;
                 buffer->edgeRoom = edge_room;
-                buffer->frameBuffer = fio_malloc(alloc_size + edge_size + 0x1000);
-
-                /* MLP: not enough memory for 16-bit decoder output? use the old size and 14-bit output for this file */
-                if (!buffer->frameBuffer && alloc_size > frame_size * 16 / 14)
-                {
-                    alloc_size = frame_size * 16 / 14;
-                    buffer->allocSize = alloc_size;
-                    buffer->frameBuffer = fio_malloc(alloc_size + edge_size + 0x1000);
-                    mlp_force_p14 = 1;
-                }
-                buffer->frameBufferAligned = (void *) ((((uint32_t)buffer->frameBuffer + 0x1000) & ~0xFFF) + edge_room);
+                mlp_dec_jobs[mlp_slot].alloc_size = alloc_size;
+                mlp_dec_jobs[mlp_slot].alloc_min = alloc_min;
+                mlp_dec_jobs[mlp_slot].edge_size = edge_size;
             }
+            else fit = mlp_fit_buffer(buffer, frame_size, alloc_size, alloc_min, edge_room, edge_size);
+            if (fit == 2) mlp_force_p14 = 1;
 
             /* the largest clips (1x3: 1736x2214) may not leave room for a third buffer: two will do */
-            if(!buffer->frameBuffer && mlv_play_frame_bufs > 2)
+            if (!fit && mlv_play_frame_bufs > 2)
             {
                 mlv_play_frame_bufs--;
                 free(buffer);
                 continue;
             }
 
-            if(!buffer->frameBuffer)
+            if (!fit)
             {
                 /* leave_playback frees it with the others */
-                buffer->frameSize = buffer->allocSize = 0;
                 msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
                 bmp_printf(FONT_MED, 30, 400, "allocation failed (%d KB)", (alloc_size + 0x1000) / 1024);
                 beep();
@@ -2833,8 +2979,13 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                     /* wait until the decoder is done with this slot's previous frame */
                     int waited = 0;
                     uint32_t t_slot = mlpt_now();
-                    while (take_semaphore(mlp_dec_slot_sem[mlp_slot], 100) && !mlv_play_should_stop() && ++waited < 30);
-                    mlpt_add(MLPT_SLOT, t_slot);
+                    int got = late;
+                    while (!got && !(got = !take_semaphore(mlp_dec_slot_sem[mlp_slot], 100)) && !mlv_play_should_stop()
+                           && !mlv_play_seek_frame && !mlv_play_seek_req && !mlp_dec_nomem && waited < 30)
+                    {
+                        waited = mlp_dec_in_hw ? waited + 1 : 0;
+                    }
+                    if (!late) mlpt_add(MLPT_SLOT, t_slot);
                     if (waited >= 30)
                     {
                         /* MLP6b: the decoder stopped working: end this clip, decode in the reader from now on */
@@ -2842,10 +2993,16 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                         msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
                         break;
                     }
-                    if (mlv_play_should_stop())
+                    if (!got && !mlv_play_should_stop() && !mlp_dec_nomem)
                     {
-                        give_semaphore(mlp_dec_slot_sem[mlp_slot]);
+                        /* a seek: start again there */
                         msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
+                        continue;
+                    }
+                    if (mlv_play_should_stop() || mlp_dec_nomem)
+                    {
+                        if (got) give_semaphore(mlp_dec_slot_sem[mlp_slot]);
+                        if (!late) msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
                         break;
                     }
                     read_buffer = mlp_slot ? mlp_decomp_buf2 : mlv_play_decomp_buf;
@@ -2858,7 +3015,8 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 bmp_printf(FONT_MED, 30, 400, "ERROR 0x%X 0x%X 0x%X 0x%X 0x%X", read_size, frame_size, buffer->frameSize, vidf_block.frameSpace, vidf_block.blockSize);
                 beep();
                 msleep(1000);
-                msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
+                if (late) give_semaphore(mlp_dec_slot_sem[mlp_slot]);
+                else msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
                 break;
             } 
             
@@ -2900,7 +3058,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                     /* another layout: read this clip's frames in two steps */
                     mlp_whole_ok = 0;
                     if (mlp_async) give_semaphore(mlp_dec_slot_sem[mlp_slot]);
-                    msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
+                    if (!late) msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
                     continue;
                 }
             }
@@ -2931,7 +3089,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 if (mlp_async)
                 {
                     struct mlp_dec_job *j = &mlp_dec_jobs[mlp_slot];
-                    j->buffer = buffer;
+                    j->buffer = late ? NULL : buffer;
                     j->suite = mlp_slot ? mlp_decomp_suite2 : mlv_play_decomp_suite;
                     j->slot = mlp_slot;
                     j->out_bpp = output_bpp;
