@@ -520,6 +520,34 @@ static void test_dual(void)
         if (mlps_line_noise(out, W * 2, W, H / 4) > 5) { printf("lines left with 4 rows\n"); fails++; }
     }
     if (mlps_combine(2186, 312, 1) != 4 || mlps_combine(728, 312, 1) != 2 || mlps_combine(728, 312, 0) != 4) { printf("rows to combine\n"); fails++; }
+    /* thumbnails: a grey subject stays grey, whatever row the pairs start on; also where one exposure clips */
+    for (int first = 0; first < 4; first++)
+        for (int row = 0; row <= 4; row += 2)
+            for (int level = 100; level <= 6400; level *= 4)
+                for (int b = 14; b <= 16; b += 2)
+                {
+                    uint32_t px[16];
+                    uint16_t f[8 * 16] = { 0 };
+                    int rgb[3], range = 852, words = 16 * b / 16;
+                    for (int y = 0; y < 8; y++)
+                    {
+                        for (int x = 0; x < 16; x++)
+                        {
+                            double gain = (y & 1) == (x & 1) ? ((y & 1) ? 1.5 : 2) : 1;     /* R G / G B */
+                            double v = level / gain / ((((y + first) >> 1) & 1) ? 8 : 1);
+                            px[x] = 2048 + (int) MIN(v, range);
+                        }
+                        if (b == 14) pack(f + y * words, px, 16, 14);
+                        else for (int x = 0; x < 16; x++) f[y * words + x] = px[x] << 2;
+                    }
+                    int k = b == 16 ? 4 : 1;
+                    mlps_thumb_cell(f + row * words, words, 6, b, 2048 * k, range * k, rgb);
+                    if (abs(rgb[0] - rgb[1]) > 6 || abs(rgb[2] - rgb[1]) > 6 || rgb[1] < 40)
+                    {
+                        printf("thumbnail: start %d row %d level %d: %d %d %d\n", first, row, level, rgb[0], rgb[1], rgb[2]);
+                        fails++;
+                    }
+                }
     printf("dual iso ok if no message above\n");
 }
 

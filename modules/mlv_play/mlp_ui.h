@@ -870,7 +870,7 @@ static void mlpu_osd_task(void *priv)
 #define MLPU_HDR_H  40
 #define MLPU_GX(c)  (12 + (c) * (MLPU_TW + 12))
 #define MLPU_GY(r)  (MLPU_HDR_H + 14 + (r) * (MLPU_TH + 14))
-#define MLPU_THM_MAGIC 0x324D4854   /* "THM2" */
+#define MLPU_THM_MAGIC 0x334D4854   /* "THM3": pictures saved by older versions are made again */
 
 struct mlpu_thumb
 {
@@ -964,16 +964,6 @@ static void mlpu_read_info(struct mlpu_thumb *t)
     fio_free(hb);
 }
 
-/* pixel x of a row in ML's packed format (MSB first bit stream in 16-bit words) or 16-bit words */
-static inline int mlpu_px(const uint16_t *row, int x, int bpp)
-{
-    if (bpp == 16) return row[x];
-    uint32_t bit = (uint32_t) x * bpp;
-    uint32_t k = bit >> 4;
-    uint32_t v = ((uint32_t) row[k] << 16) | row[k + 1];
-    return (v >> (32 - bpp - (bit & 15))) & ((1 << bpp) - 1);
-}
-
 static void mlpu_gamma_init(void)
 {
     if (mlpu_gamma[1023]) return;
@@ -1001,14 +991,10 @@ static void mlpu_make_picture(uint8_t *img, const void *frame, int w, int h, int
     int range = MAX(white - black, 16);
     int pitch_words = (int)((uint32_t) w * bpp / 16);
     const uint16_t *base = frame;
-    /* daylight white balance for Canon sensors, x256 */
-    const int wr = 512, wb = 384;
     for (int y = 0; y < dh; y++)
     {
-        int sy = ((y * h / dh) & ~1);
-        sy = MIN(sy, h - 2);
-        const uint16_t *r0 = base + sy * pitch_words;
-        const uint16_t *r1 = r0 + pitch_words;
+        int sy = MIN((y * h / dh) & ~1, (h - 4) & ~1);
+        const uint16_t *rows = base + sy * pitch_words;
         uint8_t *o = img + ((dy + y) * MLPU_TW + dx) * 2;
         for (int x = 0; x < dw; x += 2)
         {
@@ -1017,13 +1003,8 @@ static void mlpu_make_picture(uint8_t *img, const void *frame, int w, int h, int
             {
                 int sx = (((x + k) * w / dw) & ~1);
                 sx = MIN(sx, w - 2);
-                int R = mlpu_px(r0, sx, bpp) - black;
-                int G = ((mlpu_px(r0, sx + 1, bpp) + mlpu_px(r1, sx, bpp)) >> 1) - black;
-                int B = mlpu_px(r1, sx + 1, bpp) - black;
-                R = COERCE(R * wr / range * 4, 0, 1023);    /* (*1024 / range) with the gains */
-                G = COERCE(G * 1024 / range, 0, 1023);
-                B = COERCE(B * wb / range * 4, 0, 1023);
-                rgb[k][0] = mlpu_gamma[R]; rgb[k][1] = mlpu_gamma[G]; rgb[k][2] = mlpu_gamma[B];
+                mlps_thumb_cell(rows, pitch_words, sx, bpp, black, range, rgb[k]);
+                for (int c = 0; c < 3; c++) rgb[k][c] = mlpu_gamma[rgb[k][c]];
             }
             int Y0 = (66 * rgb[0][0] + 129 * rgb[0][1] + 25 * rgb[0][2] + 128) / 256 + 16;
             int Y1 = (66 * rgb[1][0] + 129 * rgb[1][1] + 25 * rgb[1][2] + 128) / 256 + 16;

@@ -361,3 +361,4 @@ pairs can start on an odd row.
 Zoomed in, the rows are shown as they are.
 Third diagnostic line: `dual P T (samples) /N lines A B`: P seen in the picture (1, 0, -2 cannot tell), T in the
 clip, N rows combined, A B what is left with two rows (from row 0, from row 1).
+Thumbnails average 4 rows per line for the same reason (2 gave blue pictures); the cache is "THM3".

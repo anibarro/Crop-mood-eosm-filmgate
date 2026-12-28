@@ -79,6 +79,41 @@ static int mlps_dual_tag(const uint8_t *head, int len)
     return -1;
 }
 
+/* pixel x of a row in ML's packed format (MSB first bit stream in 16-bit words) or 16-bit words */
+static inline int mlps_px(const uint16_t *row, int x, int bpp)
+{
+    if (bpp == 16) return row[x];
+    uint32_t bit = (uint32_t) x * bpp;
+    uint32_t k = bit >> 4;
+    uint32_t v = ((uint32_t) row[k] << 16) | row[k + 1];
+    return (v >> (32 - bpp - (bit & 15))) & ((1 << bpp) - 1);
+}
+
+static inline int mlps_level(int v, int gain, int range)
+{
+    v = v * gain / range;
+    return v < 0 ? 0 : v > 1023 ? 1023 : v;
+}
+
+/* a cell of 2 x 4 pixels of the clip for the thumbnails: R, G, B, 0..1023 (linear).
+ * 4 rows, so that every colour has both exposures of a Dual ISO clip.  With 2 rows, red came from one and
+ * blue from the other when the pairs start on an odd row: blue pictures, or blue and yellow stripes.
+ * Each exposure is limited before the average, or clipped areas would turn pink. */
+static void mlps_thumb_cell(const uint16_t *rows, int pitch_words, int x, int bpp, int black, int range, int rgb[3])
+{
+    rgb[0] = rgb[1] = rgb[2] = 0;
+    for (int i = 0; i < 4; i += 2)
+    {
+        const uint16_t *r0 = rows + i * pitch_words, *r1 = r0 + pitch_words;
+        /* daylight white balance for Canon sensors: 2.0, 1.5 */
+        rgb[0] += mlps_level(mlps_px(r0, x, bpp) - black, 2048, range);
+        rgb[1] += mlps_level(mlps_px(r0, x + 1, bpp) - black, 1024, range);
+        rgb[1] += mlps_level(mlps_px(r1, x, bpp) - black, 1024, range);
+        rgb[2] += mlps_level(mlps_px(r1, x + 1, bpp) - black, 1536, range);
+    }
+    rgb[0] /= 2; rgb[1] /= 4; rgb[2] /= 2;
+}
+
 /* how much of the pattern is left in a picture that was made smaller by 2: x10 levels */
 static int mlps_line_noise(const uint8_t *pic, int pitch, int w, int rows)
 {
