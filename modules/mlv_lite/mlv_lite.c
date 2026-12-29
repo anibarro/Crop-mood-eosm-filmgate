@@ -220,7 +220,7 @@ static CONFIG_INT("raw.killgd", kill_gd, 0);
 /* V10: red border round the screen while recording (easy to see on an external monitor);
  * Settings > REC Border */
 static CONFIG_INT("raw.rec.border", rec_border, 1);
-/* V10: Settings > Compression: Canon's code table, or the tuned ones for 12 / 11 / 10 bit
+/* V10: Settings > Compression: Canon's code table, or one made for the picture
  * (lossless.c, lossless_set_tuned_table).  Off by default. */
 static CONFIG_INT("raw.tuned.table", tuned_table, 0);
 /* V10: clip names.  0 = date/time (M01-1234.MLV); 1..8 = camera A..H, reel and clip
@@ -4638,8 +4638,8 @@ void raw_video_rec_task(uint32_t thread)
             goto cleanup;
         }
 
-        /* V10: the tuned code tables, at 12 / 11 / 10 bit only (they are made for those) */
-        lossless_set_tuned_table(tuned_table && OUTPUT_COMPRESSION && !OUTPUT_14BIT);
+        /* code tables made for the picture (starts anew with each clip) */
+        lossless_set_tuned_table(tuned_table && OUTPUT_COMPRESSION);
 
         /* Need to start the recording of audio before the init of the mlv chunk */
         mlv_rec_call_cbr(MLV_REC_EVENT_STARTING, NULL);
@@ -5299,8 +5299,8 @@ static struct menu_entry slim_tuned_table_menu[] =
         .choices   = CHOICES("Canon", "Adaptive"),
         .edit_mode = EM_INLINE_ADJUST,
         .icon_type = IT_DICE,
-        .help      = "Adaptive: picks the best of three Huffman tables for each frame.",
-        .help2     = "Still lossless (same pixels); smaller files at 10 and 11-bit. 14-bit always uses Canon's.",
+        .help      = "Adaptive: fits the compression to the picture while recording.",
+        .help2     = "Still lossless (same pixels), smaller files. Most at 10 and 11-bit.",
     },
 };
 

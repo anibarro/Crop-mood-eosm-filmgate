@@ -64,15 +64,21 @@ ME=modules/mlv_play/mlp_engine.h
   python3 tests/extract.py $ME function mlpe_setup_geometry
 } > "$OUT/mlp_geometry_snippet.h"
 
+python3 tests/extract.py src/raw.h block "struct raw_pixblock" > "$OUT/raw_pixblock.h"
+
 # 2. structure check: the film table exists once, in src/film-formats.h only
 if grep -n '"Super 8 Actual"\|"A35 Anamorphic 2x"' modules/crop_rec/crop_rec.c modules/mlv_lite/mlv_lite.c; then
   echo "FAIL: a film table is duplicated in a module"; exit 1
 fi
 
 # 3. build and run
-for t in film settings menu gain ltc fps anim player sampling; do
+for t in film settings menu gain ltc fps anim player sampling lj92; do
   echo "== $t"
-  gcc $CF -o "$OUT/$t" tests/${t}_tests.c -lm
+  extra=
+  if [ $t = lj92 ]; then      # ML's LJ92 decoder, as it is (not our warnings)
+    gcc -std=gnu99 -w -c -o "$OUT/dec.o" modules/mlv_rec/lj92.c; extra="$OUT/dec.o"
+  fi
+  gcc $CF -o "$OUT/$t" tests/${t}_tests.c $extra -lm
   "$OUT/$t"
 done
 echo "ALL TESTS PASSED"

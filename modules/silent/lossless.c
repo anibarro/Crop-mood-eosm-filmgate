@@ -3,6 +3,7 @@
 #include "lens.h"
 #include "raw.h"
 #include "edmac.h"
+#include "lj92_table.h"
 
 struct TwoInTwoOutLosslessPath_args
 { 
@@ -131,73 +132,98 @@ int lossless_init()
 
 static uint32_t start_time = 0;
 
-/* ---- V10: code tables for reduced bit depths ----
+/* ---- code tables made for the picture ----
  * Canon's encoder codes each pixel's difference from its neighbour with a fixed table made for
  * 14-bit stills: the shortest codes go to differences of 32-63.  At 12 / 11 / 10 bit (crop_rec's
  * lower analog gain) the differences are about 4x smaller and mostly fall where that table's codes
  * are long.  On EOS M 2.0.2, TwoInTwoOutJpegPath gives the encoder its table from RAM (two 48-byte
  * tables, one per component of the two-component stream, from 0x8E0E8: 16 bytes BITS, 16 bytes
  * HUFFVAL, 16 zero, as a JPEG DHT), and the encoder writes the table it used into each frame's
- * header, so decoders follow it (V10 test: Canon / tuned clips of one scene decoded the same; the
- * tuned one 7.0 % smaller, as computed).
- * Which table suits depends on the picture: the less detail (or noise), the smaller the
- * differences.  So there are three, and each frame uses the one the last frame's size points to
- * (bits a pixel with the table it had; switch points from the V10 test clips, with some overlap
- * so it does not flip back and forth; B -> C at 8.1 bits a pixel since the daylight test, where Canon's
- * was already 0.6 % better at 8.17):
- *   A  dark / low detail       (dark ISO 100 / 400 ~44 % smaller than Canon, night scene 20 %, highlights 30 %)
- *   B  ordinary scenes         (lit indoor scene 9 % smaller; at 2x its contrast 1 %)
- *   C  Canon's, for very detailed or noisy pictures (where it is best)
- * Each frame is coded with one table and carries it, so a switch never breaks a frame; a frame
- * after a sudden change of scene may be up to ~20 % larger than it could be, once.
- * V10 daylight test (one scene, 12 / 11 / 10 bit, ISO 100 / 200 / 400, all frames decoded): against
- * Canon's table at the same bit depth -5 / 0 / 0 % (12), -12 / -3 / 0 % (11), -19 / -10 / -2 % (10);
- * a table made for each frame would gain only 1.5-3 % more. */
+ * header, so decoders follow it (V10 test: Canon / tuned clips of one scene decoded the same).
+ * V10 chose between Canon's and two fixed tables from the size of the last frame, at 12 / 11 / 10 bit.
+ * Now the table is built from the picture itself, at every bit depth (idea and 5D3 results: ozcancelik,
+ * ML forum topic 27490): every ADAPT_FRAMES frames a small sample is counted while the encoder works
+ * and this task only waits for it; the next frame gets the new table if that saves at least 1 %.
+ * Canon's table is put back after every frame. */
+#define EOSM_TTL_TABLES 0x0008E0E8
+#define ADAPT_FRAMES 8
+
 static int tuned_table_on = 0;
-static int tuned_choice = 1;            /* 0 = A, 1 = B, 2 = C (Canon's) */
-void lossless_set_tuned_table(int on) { tuned_table_on = on; tuned_choice = 1; }
+static volatile int adapt_restart = 1;
+static int adapt_count = 0;             /* frames since the last sample */
+static int adapt_have = 0;              /* adapt_table is in use (0: Canon's) */
+static uint8_t adapt_table[48];
+
+void lossless_set_tuned_table(int on) { adapt_restart = 1; tuned_table_on = on; }
 
 static const uint8_t canon_table_bits[16] = { 0, 1, 4, 2, 3, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0 };
-static const uint8_t tuned_tables[2][48] =
-{
-    {   /* A: lengths (category 0..14) 3 2 2 2 4 5 6 7 8 9 10 11 12 14 13 */
-        0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00,
-        0x01, 0x02, 0x03, 0x00, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0E, 0x0D, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    },
-    {   /* B: lengths 4 4 3 2 3 3 3 4 5 6 7 8 9 11 10 */
-        0x00, 0x01, 0x04, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x03, 0x02, 0x04, 0x05, 0x06, 0x00, 0x01, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0E, 0x0D, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    },
-};
-#define EOSM_TTL_TABLES 0x0008E0E8
+static uint8_t canon_table[48];         /* copied from RAM */
 
-/* the next frame's table, from this frame's size (bits a pixel x 100, with the table it had) */
-static void tuned_table_next(uint32_t output_size, int pixels)
+/* count a sample of the frame (32 row pairs, 16 blocks of 8 pixels a row: about 6000 differences)
+ * and build the table for it */
+static void adapt_measure(uint32_t src, int src_width, int width, int height)
 {
-    if (pixels <= 0) return;
-    int bpp = (int) ((uint64_t) output_size * 800 / pixels);
-    if      (tuned_choice == 0 && bpp > 650) tuned_choice = 1;
-    else if (tuned_choice == 1 && bpp < 620) tuned_choice = 0;
-    else if (tuned_choice == 1 && bpp > 810) tuned_choice = 2;
-    else if (tuned_choice == 2 && bpp < 790) tuned_choice = 1;
+    int pitch = src_width * 14/8;
+    int blocks = width / 8;
+    if (blocks < 16 || height < 64) return;
+
+    static uint32_t hist[LJT_CLASSES];
+    static uint8_t table[48];
+    memset(hist, 0, sizeof(hist));
+    for (int i = 0; i < 32; i++)
+    {
+        int y = ((2*i + 1) * height / 64) & ~1;
+        for (int k = 0; k < 32; k++)
+        {
+            /* both rows of the pair (R/G and G/B); the columns move along from pair to pair */
+            int b = ((k/2) * blocks + (i * 7 % 16) * blocks / 16) / 16;
+            const volatile uint16_t * p = UNCACHEABLE(src + (y + (k & 1)) * pitch + b * 14);
+            uint16_t w[7];
+            for (int j = 0; j < 7; j++) w[j] = p[j];
+            ljt_count_block(w, hist);
+        }
+    }
+    ljt_build(hist, table);
+    uint32_t now = ljt_cost(hist, adapt_have ? adapt_table : canon_table);
+    uint32_t new = ljt_cost(hist, table);
+    if (new && now && new * 100 < now * 99)
+    {
+        memcpy(adapt_table, table, 48);
+        adapt_have = 1;
+    }
 }
 
-/* puts the chosen table in place; returns 1 if it did (and Canon's is in 'saved') */
+/* before a frame: 1 = its table can be replaced */
+static int adapt_begin(uint32_t src, int src_width, int width, int height)
+{
+    if (!tuned_table_on || !is_camera("EOSM", "2.0.2"))
+        return 0;
+    const uint8_t * t = (const uint8_t *) EOSM_TTL_TABLES;
+    if (memcmp(t, canon_table_bits, 16) || memcmp(t, t + 48, 48))
+        return 0;                               /* not Canon's table there: leave it alone */
+    if (adapt_restart)
+    {
+        /* a new clip: the first frame has a table that fits already */
+        adapt_restart = 0;
+        adapt_have = 0;
+        adapt_count = 0;
+        memcpy(canon_table, t, 48);
+        adapt_measure(src, src_width, width, height);
+    }
+    return 1;
+}
+
+/* puts the table in place; returns 1 if it did (and Canon's is in 'saved') */
 static int tuned_table_swap_in(uint8_t saved[96])
 {
-    if (!tuned_table_on || tuned_choice > 1 || !is_camera("EOSM", "2.0.2"))
+    if (!adapt_have)
         return 0;
     uint8_t * t = (uint8_t *) EOSM_TTL_TABLES;
-    if (memcmp(t, canon_table_bits, 16) || memcmp(t + 48, canon_table_bits, 16))
-        return 0;                               /* not Canon's table there: leave it alone */
-    const uint8_t * tuned_table = tuned_tables[tuned_choice];
     memcpy(saved, t, 96);
-    memcpy(t, tuned_table, 48);
-    memcpy(t + 48, tuned_table, 48);
-    memcpy((uint8_t *) UNCACHEABLE(t), tuned_table, 48);        /* and in RAM, for any DMA reader */
-    memcpy((uint8_t *) UNCACHEABLE(t) + 48, tuned_table, 48);
+    memcpy(t, adapt_table, 48);
+    memcpy(t + 48, adapt_table, 48);
+    memcpy((uint8_t *) UNCACHEABLE(t), adapt_table, 48);        /* and in RAM, for any DMA reader */
+    memcpy((uint8_t *) UNCACHEABLE(t) + 48, adapt_table, 48);
     return 1;
 }
 
@@ -259,9 +285,10 @@ int lossless_compress_raw_rectangle(
         MEM(WR1_Address) = 0;
     }
 
-    /* V10: the tuned code table, when asked for (Canon's is put back below) */
+    /* the code table made for the picture, when asked for (Canon's is put back below) */
     uint8_t canon_tables[96];
-    int tuned = tuned_table_swap_in(canon_tables);
+    int adapt = adapt_begin(src_adjusted, src_width, width, height);
+    int tuned = adapt && tuned_table_swap_in(canon_tables);
 
     /* configure the processing modules */
     TTL_Prepare(TTL_ResLock, &TTL_Args);
@@ -336,6 +363,13 @@ int lossless_compress_raw_rectangle(
     /* this starts the EDmac channels */
     TTL_Start(&TTL_Args);
 
+    /* the encoder has its table: use the wait to look whether the next frames need another one */
+    if (adapt && ++adapt_count >= ADAPT_FRAMES)
+    {
+        adapt_count = 0;
+        adapt_measure(src_adjusted, src_width, width, height);
+    }
+
     /* wait until finished */
     int err = take_semaphore(lossless_sem, 1000);
 
@@ -352,8 +386,6 @@ int lossless_compress_raw_rectangle(
 
     if (tuned)
         tuned_table_swap_out(canon_tables);
-    if (tuned_table_on && !err)
-        tuned_table_next(output_size, width * height);
 
     if (verbose >= 1)
     {
