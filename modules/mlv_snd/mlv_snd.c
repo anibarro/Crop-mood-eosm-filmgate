@@ -59,7 +59,7 @@ extern WEAK_FUNC(ret_0) int SoundDevActiveIn(uint32_t);
 extern WEAK_FUNC(ret_0) int SoundDevShutDownIn();
 extern WEAK_FUNC(ret_0) int StopASIFDMAADC();
 extern void SetSamplingRate(int sample_rate, int channels);
-extern volatile int audio_input_open;       /* core: tells mlv_play that the input was left on */
+extern void audio_input_on(void);           /* core: SoundDevActiveIn, after switching off one left on */
 extern uint64_t get_us_clock();
 /* core (audio-common.c): reads timecode from the audio when "Timecode In" is on; harmless otherwise */
 extern WEAK_FUNC(ret_0) void audio_tc_feed(const int16_t *data, int bytes, int channels, int rate);
@@ -401,8 +401,7 @@ static void mlv_snd_prepare_audio()
         mlv_snd_in_sample_rate = mlv_snd_rates[mlv_snd_rate_sel];
 
     /* some models may need this */
-    audio_input_open = 1;
-    SoundDevActiveIn(0);
+    audio_input_on();
 
     /* Mic preamp on before ASIF capture (VU-meter path alone is not enough on Digic V). */
     void PowerMicAmp(uint32_t);

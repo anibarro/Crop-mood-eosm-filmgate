@@ -133,7 +133,6 @@ static volatile uint32_t mlpu_shown_gen = 0;        /* MLP11: seek generation of
 static void mlp_draw_info(const screen_msg_t *m);
 static int mlpa_service(void);
 static void mlpa_release(void);
-static void mlpa_input_on(void);
 static int mlpa_hung(void);
 static uint32_t mlpa_give_up(void);
 static volatile uint32_t mlpa_lost;                 /* mlp_audio.h */
@@ -876,11 +875,7 @@ static void mlpu_osd_task(void *priv)
             mlpu_bar_hide();
         }
     }
-    if (!mlpa_lost)
-    {
-        mlpa_release();  /* OSD owns SoundDev, including when playback is aborted. */
-        mlpa_input_on();
-    }
+    if (!mlpa_lost) mlpa_release();  /* OSD owns SoundDev, including when playback is aborted. */
     if ((int) priv != mlpu_osd_gen) return;
     mlpu_bar_hide();
     mlv_play_osd_running = 0;

@@ -350,7 +350,9 @@ Thumbnails average 4 rows per line for the same reason (2 gave blue pictures); t
 mlv_snd (and the timecode listener) switch the sound input on with SoundDevActiveIn and never off.  After a
 recording the player had no sound and its buttons were dead: the task that has both hung, most likely in a
 SoundDev output call.  `audio_input_open` (audio-common.c) tells the player, which calls SoundDevShutDownIn (FF10D3A0)
-before the first sound and SoundDevActiveIn when it is left (the level meters need it).
+before the first sound.  "On" and "off" have to alternate: when the player also switched the input on as it was
+left, the output hung after the next recording.  So it does not, and `audio_input_on` switches an input that is
+still on off first (two recordings in a row).
 
 If a driver call still does not return within 2 s, a new task takes the buttons, the player goes on without
 sound and shows the address of the call.

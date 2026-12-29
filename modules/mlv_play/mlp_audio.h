@@ -104,13 +104,12 @@ static uint32_t mlpa_give_up(void)
     return mlpa_lost;
 }
 
-/* The recorder switches the sound input on (SoundDevActiveIn) and leaves it on, as the level meters need it.
- * After a recording the player had no sound and its buttons were dead. */
+/* The recorder leaves the sound input on (audio_input_on, audio-common.c).  Off before the first sound: with
+ * it on, the output hung.  Not on again when the player is left: that made two "on" with the next recording's,
+ * and the output hung after that one. */
 #define MLPA_SHUTDOWN_IN 0xFF10D3A0
-#define MLPA_ACTIVE_IN   0xFF10D148
-extern volatile int audio_input_open;       /* audio-common.c */
+extern volatile int audio_input_open;
 extern void audio_tc_listen_pause(void);
-static int mlpa_reopen_in = 0;
 
 static void mlpa_input_off(void)
 {
@@ -119,16 +118,7 @@ static void mlpa_input_off(void)
     audio_tc_listen_pause();
     MLPA_CALL0(MLPA_SHUTDOWN_IN);
     audio_input_open = 0;
-    mlpa_reopen_in = 1;
-}
-
-/* leaving the player: as the recorder left it */
-static void mlpa_input_on(void)
-{
-    if (!mlpa_reopen_in || mlpa_lost || ml_shutdown_requested || sensor_cleaning) return;   /* not into a power-off */
-    mlpa_reopen_in = 0;
-    MLPA_CALL1(MLPA_ACTIVE_IN, 0);
-    audio_input_open = 1;
+    msleep(100);        /* the driver's own task may still be at it */
 }
 
 static void mlpa_disable(void)
