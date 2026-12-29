@@ -52,13 +52,24 @@ python3 tests/extract.py $CR function slim_film_apply > "$OUT/crop_rec_apply_sni
   echo "}"
 } > "$OUT/crop_rec_sampling_snippets.h"
 
+# the player's engine set-up (tests/player_tests.c)
+ME=modules/mlv_play/mlp_engine.h
+{
+  grep -E '^#define (MLPE_TILE_[A-Z_]+|MLPE_HL\(hi, lo\)) ' $ME
+  python3 tests/extract.py $ME block    "struct mlpe_state"
+  echo "static struct mlpe_state mlpe;"
+  python3 tests/extract.py $ME function mlpe_free_lists
+  python3 tests/extract.py $ME function mlpe_free_geometry
+  python3 tests/extract.py $ME function mlpe_setup_geometry
+} > "$OUT/mlp_geometry_snippet.h"
+
 # 2. structure check: the film table exists once, in src/film-formats.h only
 if grep -n '"Super 8 Actual"\|"A35 Anamorphic 2x"' modules/crop_rec/crop_rec.c modules/mlv_lite/mlv_lite.c; then
   echo "FAIL: a film table is duplicated in a module"; exit 1
 fi
 
 # 3. build and run
-for t in film settings menu gain ltc fps anim thumb sampling; do
+for t in film settings menu gain ltc fps anim player sampling; do
   echo "== $t"
   gcc $CF -o "$OUT/$t" tests/${t}_tests.c -lm
   "$OUT/$t"

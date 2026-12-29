@@ -4346,6 +4346,9 @@ int write_mlv_chunk_headers(FILE* f, int chunk, int thread)
         /* there is a block in the queue, try to get that block */
         if(!msg_queue_receive(mlv_block_queue, &block, 0))
         {
+            /* Dual ISO queues its block before mlv_start_timestamp is set for this clip: it got a time after
+             * all the frames, where players that sort by time find it too late */
+            if (!memcmp(block->blockType, "DISO", 4)) mlv_set_timestamp(block, mlv_start_timestamp);
             fail |= !mlv_write_hdr(f, block);
             free(block);
         }

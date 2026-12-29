@@ -317,6 +317,22 @@ extern void PowerMicAmp(uint32_t);
 extern void SetSamplingRate(int sample_rate, int unknown);
 extern int beep_playing;
 
+/* 1: the sound input was switched on by audio_input_on() and is not off yet.  It stays on after a capture
+ * (the level meters need it); mlv_play switches it off before it uses the output. */
+volatile int audio_input_open = 0;
+
+/* Before a capture (here and mlv_snd).  Never on twice without an off: on the EOS M the sound output hung
+ * after the second recording, when the input had been switched on twice and off once. */
+void audio_input_on(void)
+{
+#ifdef CONFIG_EOSM
+    extern void SoundDevShutDownIn(void);
+    if (audio_input_open) SoundDevShutDownIn();
+#endif
+    audio_input_open = 1;
+    SoundDevActiveIn(0);
+}
+
 #define TC_LISTEN_RATE      48000
 #define TC_LISTEN_BYTES     (TC_LISTEN_RATE * 2 * 2 / 20)  /* 50 ms of 16-bit stereo: 9600 */
 #define TC_LISTEN_BUFS      3
@@ -351,7 +367,7 @@ static void tc_listen_start(void)
             return;
 
     /* as mlv_snd_prepare_audio() and mlv_snd_cbr_started() */
-    SoundDevActiveIn(0);
+    audio_input_on();
     PowerMicAmp(0);
     SetSamplingRate(TC_LISTEN_RATE, 0);
     MEM(0xC092011C) = 6;            /* 16 bit stereo */
