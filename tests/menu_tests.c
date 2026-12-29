@@ -16,6 +16,8 @@ static int apply_calls = 0;
 enum { CROP_PRESET_OFF, CROP_PRESET_1X1, CROP_PRESET_1X3, CROP_PRESET_3X3 };
 static int g_preset = CROP_PRESET_3X3, crop_preset_1x1_res_menu = 3, crop_preset_1x3_res_menu = 1;
 #define CROP_PRESET_MENU g_preset
+static int manual_focus = 0, lv_af_mode = 1;     /* AF method: 1 FlexiZone Single, 3 Multi */
+static int is_manual_focus(void) { return manual_focus; }
 
 #include "crop_rec_menu_snippets.h"
 
@@ -120,6 +122,16 @@ int main(void)
             int fits976 = a35 && film_frames[film_frame_index(f, k)].h <= 958;
             CHECK(!!(mask & 0x10) == a35, "format %d frame %d: 36 fps offered=%d, expected %d (mask %x)", f, k, !!(mask & 0x10), a35, mask);
             CHECK(!!(mask & 0x20) == fits976, "format %d frame %d: 48 fps offered=%d, expected %d (mask %x)", f, k, !!(mask & 0x20), fits976, mask);
+            /* the rows read at 48 fps hold the frame; the 738-row readout only with manual focus
+             * and FlexiZone Multi (its preview freezes otherwise) */
+            if (mask & 0x20)
+                for (int c = 0; c < 4; c++)
+                {
+                    manual_focus = c & 1; lv_af_mode = c & 2 ? 3 : 1;
+                    int h = film_frames[film_frame_index(f, k)].h;
+                    CHECK(a35_48_rows() >= h && a35_48_rows() == (c == 3 && h <= 738 ? 738 : 958),
+                          "format %d frame %d, MF %d, AF method %d: %d rows at 48 fps", f, k, manual_focus, lv_af_mode, a35_48_rows());
+                }
             if (film_is_cm(f) && ro == FILM_RO_3X3)
                 CHECK(mask & 4, "CROP MOOD 3x3 frame %d must offer 29.97 (mask %x)", k, mask);
             else if (!film_is_video(f))

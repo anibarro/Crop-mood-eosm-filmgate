@@ -29,6 +29,7 @@ CR=modules/crop_rec/crop_rec.c
   python3 tests/extract.py $CR function slim_film_sync
   python3 tests/extract.py $CR function slim_1x1_resolve
   python3 tests/extract.py $CR function slim_film_frame_height
+  python3 tests/extract.py $CR function a35_48_rows
   python3 tests/extract.py $CR function slim_line_clocks
   python3 tests/extract.py $CR function slim_readout_x10
   python3 tests/extract.py $CR function slim_crop_fps_mask

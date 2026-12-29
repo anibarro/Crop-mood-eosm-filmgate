@@ -772,12 +772,12 @@ static int film_frame_rect_res(int f, int res_x, int res_y, int * x, int * y, in
      * lined up with the LCD outline at 48 fps and recorded; with the outline moved up 21 rows the
      * recorded box still sat 12 (16:9) and 24 (1.85:1) rows above the frame centre, so 18 more rows up
      * (-39 in total).  2.35:1 (738-row readout) was only 4 rows off, inside the measuring error, so it
-     * is left at 0. */
+     * is left at 0.  With autofocus 2.35:1 is cut from the 958 rows as well (crop_rec, a35_48_rows). */
     int dy_rows = 0;
     if (film_frames[f].readout == FILM_RO_3X3)
     {
         int fps = fps_get_current_x1000();
-        if (fps > 47000 && fps < 49000 && res_y > 738)
+        if (fps > 47000 && fps < 49000 && max_res_y > 760)
             dy_rows = FILM_48FPS_UP_ROWS_958;
     }
 
