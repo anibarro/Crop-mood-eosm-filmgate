@@ -220,9 +220,9 @@ static CONFIG_INT("raw.killgd", kill_gd, 0);
 /* V10: red border round the screen while recording (easy to see on an external monitor);
  * Settings > REC Border */
 static CONFIG_INT("raw.rec.border", rec_border, 1);
-/* V10: Settings > Compression: Canon's code table, or the tuned ones for 12 / 11 / 10 bit
- * (lossless.c, lossless_set_tuned_table).  Off by default. */
-static CONFIG_INT("raw.tuned.table", tuned_table, 0);
+/* V10: Settings > Compression: Canon's code table, or one made for the picture
+ * (lossless.c, lossless_set_tuned_table; the default). */
+static CONFIG_INT("raw.tuned.table", tuned_table, 1);
 /* V10: clip names.  0 = date/time (M01-1234.MLV); 1..8 = camera A..H, reel and clip
  * (A001C001.MLV): the reel counts up on each new (empty) card, the clip within the reel. */
 static CONFIG_INT("raw.clip.names", clip_names, 0);
@@ -772,12 +772,12 @@ static int film_frame_rect_res(int f, int res_x, int res_y, int * x, int * y, in
      * lined up with the LCD outline at 48 fps and recorded; with the outline moved up 21 rows the
      * recorded box still sat 12 (16:9) and 24 (1.85:1) rows above the frame centre, so 18 more rows up
      * (-39 in total).  2.35:1 (738-row readout) was only 4 rows off, inside the measuring error, so it
-     * is left at 0. */
+     * is left at 0.  With autofocus 2.35:1 is cut from the 958 rows as well (crop_rec, a35_48_rows). */
     int dy_rows = 0;
     if (film_frames[f].readout == FILM_RO_3X3)
     {
         int fps = fps_get_current_x1000();
-        if (fps > 47000 && fps < 49000 && res_y > 738)
+        if (fps > 47000 && fps < 49000 && max_res_y > 760)
             dy_rows = FILM_48FPS_UP_ROWS_958;
     }
 
@@ -4638,8 +4638,8 @@ void raw_video_rec_task(uint32_t thread)
             goto cleanup;
         }
 
-        /* V10: the tuned code tables, at 12 / 11 / 10 bit only (they are made for those) */
-        lossless_set_tuned_table(tuned_table && OUTPUT_COMPRESSION && !OUTPUT_14BIT);
+        /* code tables made for the picture (starts anew with each clip) */
+        lossless_set_tuned_table(tuned_table && OUTPUT_COMPRESSION);
 
         /* Need to start the recording of audio before the init of the mlv chunk */
         mlv_rec_call_cbr(MLV_REC_EVENT_STARTING, NULL);
@@ -5299,8 +5299,8 @@ static struct menu_entry slim_tuned_table_menu[] =
         .choices   = CHOICES("Canon", "Adaptive"),
         .edit_mode = EM_INLINE_ADJUST,
         .icon_type = IT_DICE,
-        .help      = "Adaptive: picks the best of three Huffman tables for each frame.",
-        .help2     = "Still lossless (same pixels); smaller files at 10 and 11-bit. 14-bit always uses Canon's.",
+        .help      = "Adaptive: fits the compression to the picture while recording.",
+        .help2     = "Still lossless (same pixels), smaller files. Most at 10 and 11-bit.",
     },
 };
 
@@ -5915,7 +5915,7 @@ static const struct setting_range raw_settings[] = {
     SETTING(sync_beep,           0, 1, 1),
     SETTING(output_format,       0, 5, 3),
     SETTING(rec_border,          0, 1, 1),
-    SETTING(tuned_table,         0, 1, 0),
+    SETTING(tuned_table,         0, 1, 1),
     SETTING(clip_names,          0, 8, 0),
     SETTING(reel_last,           0, 999, 0),
 };

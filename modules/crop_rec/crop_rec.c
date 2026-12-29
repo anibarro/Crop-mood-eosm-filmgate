@@ -4447,6 +4447,17 @@ static void uninstall_patches()
 static int slim_crop_fps_mask(void);
 static int slim_film_frame_height(void);
 
+/* sensor rows read at 48 fps: 738 for the 2.35:1 frames, 958 for the taller ones.  In the 738-row
+ * readout the preview freezes while Canon's AeWb task runs (see reg_override_3X3).  Manual focus gets
+ * round it with FlexiZone Multi, and a recording suspends the task; with autofocus (FlexiZone Single)
+ * the preview stayed dead until REC.  So there the 2.35:1 frames are cut from the 958 rows: the same
+ * line and frame time, and as many rows recorded.  Also in MF with Single (Multi is set only once). */
+static int a35_48_rows(void)
+{
+    return slim_film_frame_height() <= 738 && is_manual_focus() && lv_af_mode != 1 ? 738 : 958;
+}
+static int a35_48_rows_set = 0;     /* the ones in use (update_patch), 0 = not 48 fps */
+
 static void update_patch()
 {
     if (CROP_PRESET_MENU && is_movie_mode())
@@ -4471,13 +4482,16 @@ static void update_patch()
         /* 48 fps: a full 1160-row readout cannot go that fast, so the A35 frames that fit
          * in a shorter readout are read from one of the High FPS readouts instead.  The menu
          * still shows the same A35 format; only the sensor readout underneath changes.
-         *   2.35:1 (722 rows)         -> 1736x738 readout (proven at 57 fps, run slower)
+         *   2.35:1 (728 rows)         -> 1736x738 readout (proven at 57 fps, run slower); with autofocus
+         *                                the 958-row one (see a35_48_rows)
          *   16:9 and 1.85:1 (954/916) -> 1736x958 readout (experimental) */
         a35_short_readout = 0;
+        a35_48_rows_set = 0;
         if (crop_preset_fps == 5)
         {
             crop_preset_3x3_res = 0;    /* High_FPS */
-            if (slim_film_frame_height() <= 738)
+            a35_48_rows_set = a35_48_rows();
+            if (a35_48_rows_set == 738)
                 crop_preset_ar = 3;     /* 2.35:1, 1736x738 */
             else
             {
@@ -5814,7 +5828,7 @@ static void slim_crop_expected_res(int *w, int *h)
             *w = 1736; *h = 1160;  /* 3:2 */
             /* 48 fps reads a shorter readout instead: 738 rows (2.35:1) or 958 rows */
             if (crop_preset_fps_menu == 5 && (slim_crop_fps_mask() & 0x20))
-                *h = slim_film_frame_height() <= 738 ? 738 : 958;
+                *h = a35_48_rows();
         }
         return;
     }
@@ -7459,7 +7473,10 @@ int check_if_settings_changed()
         old_diso_fix   != fix_dual_iso_flicker      ||
         old_crop_preset_fps_reduce != crop_preset_fps_reduce ||
         old_fps_over != fps_over ||
-        old_shutter_range != shutter_range)
+        old_shutter_range != shutter_range ||
+        /* 48 fps: AF / MF or the AF method switched while Live View runs */
+        (a35_48_rows_set && crop_preset_fps_menu == 5 && CROP_PRESET_MENU == CROP_PRESET_3X3 &&
+         !RECORDING && a35_48_rows() != a35_48_rows_set))
     {
         return 1;
     }
