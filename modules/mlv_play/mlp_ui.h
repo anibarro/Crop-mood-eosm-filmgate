@@ -131,8 +131,14 @@ static volatile uint32_t mlpu_info_gen = 0;
 static volatile int mlpu_video_dirty = 0;
 static volatile uint32_t mlpu_shown_gen = 0;        /* MLP11: seek generation of the frame on screen */           /* screen cleared: the paused frame is drawn again */
 static void mlp_draw_info(const screen_msg_t *m);
-static void mlpa_service(void);
+static int mlpa_service(void);
 static void mlpa_release(void);
+static void mlpa_input_on(void);
+static int mlpa_hung(void);
+static uint32_t mlpa_give_up(void);
+static volatile uint32_t mlpa_lost;                 /* mlp_audio.h */
+static volatile int mlpu_osd_gen = 0;               /* the OSD task that has the keys */
+static volatile uint32_t mlpu_sound_msg = 0;        /* tell once that the sound hung: the driver call */
 static volatile int mlpa_active_hint = 0;
 static void mlp_clear_info(void);
 static struct msg_queue *mlpu_grid_queue = 0;
@@ -262,7 +268,7 @@ static int mlpu_confirm(struct msg_queue *queue, const char *title, const char *
     for (int t = 0; t < 600 && result < 0 && !mlv_play_render_abort; t++)    /* 60 s, then cancel */
     {
         uint32_t key;
-        mlpa_service();
+        if (mlpa_service()) break;
         if (msg_queue_receive(queue, &key, mlpa_active_hint ? 20 : 100)) { if (mlv_play_render_abort) break; continue; }
         if (mlv_play_render_abort) break;
         int x, y, dy;
@@ -653,11 +659,29 @@ static void mlpu_osd_task(void *priv)
     int last_paused = -1, last_exact = -1;
     const char *last_mode = NULL;
 
+    if (mlpu_sound_msg)
+    {
+        /* this task takes over from one that hung in the sound driver */
+        char msg[64];
+        snprintf(msg, sizeof(msg), "No sound (%x)\nRestart camera", mlpu_sound_msg);
+        mlpu_sound_msg = 0;
+        mlv_play_show_dlg(8000, msg);
+        mlpu_vol_open = 0;
+        mlpu_bar_show();
+        last_activity = get_ms_clock();
+    }
+
     TASK_LOOP
     {
         uint32_t key;
         mlpu_overlay_update();
         mlpa_service();     /* MLP11c: sound runs in this task */
+        if ((int) priv != mlpu_osd_gen)
+        {
+            /* the sound driver came back after another task took over */
+            mlpa_release();
+            return;
+        }
         int got = !msg_queue_receive(mlv_play_queue_osd, &key, mlpa_active_hint ? 20 : 100);
         if (mlv_play_render_abort) break;
 
@@ -696,7 +720,7 @@ static void mlpu_osd_task(void *priv)
                         int up = 0;
                         for (int n = 0; n < 500 && !up && !mlv_play_render_abort; n++)     /* at most 15 s */
                         {
-                            mlpa_service();
+                            if (mlpa_service()) break;
                             if (!msg_queue_receive(mlv_play_queue_osd, &k2, 30))
                             {
                                 if (k2 == MODULE_KEY_UNTOUCH_1_FINGER) { mlpu_touch_key(k2, &x, &y, &dy); up = 1; }
@@ -852,7 +876,12 @@ static void mlpu_osd_task(void *priv)
             mlpu_bar_hide();
         }
     }
-    mlpa_release();  /* OSD owns SoundDev, including when playback is aborted. */
+    if (!mlpa_lost)
+    {
+        mlpa_release();  /* OSD owns SoundDev, including when playback is aborted. */
+        mlpa_input_on();
+    }
+    if ((int) priv != mlpu_osd_gen) return;
     mlpu_bar_hide();
     mlv_play_osd_running = 0;
 }

@@ -317,6 +317,10 @@ extern void PowerMicAmp(uint32_t);
 extern void SetSamplingRate(int sample_rate, int unknown);
 extern int beep_playing;
 
+/* 1: the sound input was switched on (SoundDevActiveIn) and never off: here or by mlv_snd.
+ * mlv_play switches it off before it uses the output, and on again when it is left. */
+volatile int audio_input_open = 0;
+
 #define TC_LISTEN_RATE      48000
 #define TC_LISTEN_BYTES     (TC_LISTEN_RATE * 2 * 2 / 20)  /* 50 ms of 16-bit stereo: 9600 */
 #define TC_LISTEN_BUFS      3
@@ -351,6 +355,7 @@ static void tc_listen_start(void)
             return;
 
     /* as mlv_snd_prepare_audio() and mlv_snd_cbr_started() */
+    audio_input_open = 1;
     SoundDevActiveIn(0);
     PowerMicAmp(0);
     SetSamplingRate(TC_LISTEN_RATE, 0);

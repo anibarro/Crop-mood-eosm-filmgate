@@ -44,10 +44,32 @@ static const struct { uint32_t addr, instr, fnv; } mlpa_fp[] = {
     { 0xFF10D3E0, 0xE92D4010, 0xD7AD8FAC },   /* SoundDevStandbyOut */
 };
 
-#define MLPA_CALL0(a)        ((int (*)(void))(a))()
-#define MLPA_CALL1(a, x)     ((int (*)(int))(a))((int)(x))
-#define MLPA_CALL2(a, x, y)  ((int (*)(int, int))(a))((int)(x), (int)(y))
-#define MLPA_CALL3(a, x, y, z) ((int (*)(int, int, int))(a))((int)(x), (int)(y), (int)(z))
+/* The driver call that is running, and since when.  They wait inside Canon's code without a limit, and this
+ * runs in the task that has the buttons: when one does not come back, the render task gives the buttons to a
+ * new task (mlpa_hung, mlpa_give_up) and the player goes on without sound. */
+static volatile uint32_t mlpa_in_call = 0, mlpa_call_t = 0;
+static volatile uint32_t mlpa_lost = 0;     /* the call that hung; no sound until the camera restarts */
+
+static int mlpa_call(uint32_t addr, int a, int b, int c)
+{
+    mlpa_call_t = get_ms_clock();
+    mlpa_in_call = addr;
+    int r = ((int (*)(int, int, int)) addr)(a, b, c);
+    mlpa_in_call = 0;
+    return r;
+}
+
+#define MLPA_CALL0(a)          mlpa_call(a, 0, 0, 0)
+#define MLPA_CALL1(a, x)       mlpa_call(a, (int)(x), 0, 0)
+#define MLPA_CALL2(a, x, y)    mlpa_call(a, (int)(x), (int)(y), 0)
+#define MLPA_CALL3(a, x, y, z) mlpa_call(a, (int)(x), (int)(y), (int)(z))
+
+/* a normal call takes far less; SoundDevLock gives up by itself after 0.5 s */
+static int mlpa_hung(void)
+{
+    uint32_t t = mlpa_call_t;
+    return mlpa_in_call && !mlpa_lost && get_ms_clock() - t > 2000;
+}
 
 #define MLPA_NBUF   6       /* 6 x 1/8 s, all in the driver's stock (it holds 10) */
 
@@ -74,6 +96,40 @@ static struct
     volatile uint32_t cb_n;     /* buffers completed by the driver */
     uint32_t added, t_start;    /* buffers submitted and refill clock origin */
 } mlpa;
+
+static uint32_t mlpa_give_up(void)
+{
+    mlpa_lost = mlpa_in_call;
+    mlpa.ok = -1;
+    return mlpa_lost;
+}
+
+/* The recorder switches the sound input on (SoundDevActiveIn) and leaves it on, as the level meters need it.
+ * After a recording the player had no sound and its buttons were dead. */
+#define MLPA_SHUTDOWN_IN 0xFF10D3A0
+#define MLPA_ACTIVE_IN   0xFF10D148
+extern volatile int audio_input_open;       /* audio-common.c */
+extern void audio_tc_listen_pause(void);
+static int mlpa_reopen_in = 0;
+
+static void mlpa_input_off(void)
+{
+    if (!audio_input_open) return;
+    if ((MEM(MLPA_SHUTDOWN_IN) & 0xFFFF0000) != 0xE92D0000) return;     /* not the start of a function */
+    audio_tc_listen_pause();
+    MLPA_CALL0(MLPA_SHUTDOWN_IN);
+    audio_input_open = 0;
+    mlpa_reopen_in = 1;
+}
+
+/* leaving the player: as the recorder left it */
+static void mlpa_input_on(void)
+{
+    if (!mlpa_reopen_in || mlpa_lost || ml_shutdown_requested || sensor_cleaning) return;   /* not into a power-off */
+    mlpa_reopen_in = 0;
+    MLPA_CALL1(MLPA_ACTIVE_IN, 0);
+    audio_input_open = 1;
+}
 
 static void mlpa_disable(void)
 {
@@ -177,6 +233,8 @@ static int mlpa_start(FILE **files, uint32_t frame, uint32_t fps1000)
     uint64_t sample = fps1000 ? (uint64_t) frame * mlpa.rate * 1000 / fps1000 : 0;
     mlpa.cursor = (uint32_t) MIN(sample * mlpa.align, (uint64_t) mlpa.total);
 
+    mlpa_input_off();
+    if (mlpa_lost) return 0;
     int r = MLPA_CALL1(0xFF10D108, 500);
     if (r != 0) return 0;
     MLPA_CALL0(0xFF10D6F0);
@@ -226,7 +284,7 @@ static void mlpa_release(void)
     mlpa_phase = 0;
 }
 
-static void mlpa_service(void)
+static void mlpa_step(void)
 {
     if (mlpa_close_req)
     {
@@ -285,6 +343,14 @@ static void mlpa_service(void)
         MLPA_CALL2(0xFF10D434, mlpa.buf[i], mlpa.blen);
         mlpa.added++;
     }
+}
+
+/* 1: a driver call hung in here and came back too late: another task has the buttons now */
+static int mlpa_service(void)
+{
+    if (mlpa_lost) return 0;
+    mlpa_step();
+    return mlpa_lost != 0;
 }
 
 /* reader: the clip is open and its WAVI block was read */
@@ -350,8 +416,9 @@ static void mlpa_clip_close(void)
     if (!mlpa.clip) return;
     mlpa.clip = 0;
     mlpa_active_hint = 0;
+    if (mlpa_lost) return;      /* nobody left to answer */
     mlpa_close_req = 1;
-    for (int i = 0; i < 200 && mlpa_close_req && !(mlv_play_render_abort && !mlpa_phase); i++) msleep(10);
+    for (int i = 0; i < 200 && mlpa_close_req && !mlpa_lost && !(mlv_play_render_abort && !mlpa_phase); i++) msleep(10);
     if (mlpa_close_req) mlpa_close_req = 0;
 }
 

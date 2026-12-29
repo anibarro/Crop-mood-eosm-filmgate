@@ -344,3 +344,13 @@ before December 2026 its time is after the last frame), or seen in the first fra
 pairs can start on an odd row.
 Zoomed in, the rows are shown as they are.
 Thumbnails average 4 rows per line for the same reason (2 gave blue pictures); the cache is "THM3".
+
+### Sound after a recording
+
+mlv_snd (and the timecode listener) switch the sound input on with SoundDevActiveIn and never off.  After a
+recording the player had no sound and its buttons were dead: the task that has both hung, most likely in a
+SoundDev output call.  `audio_input_open` (audio-common.c) tells the player, which calls SoundDevShutDownIn (FF10D3A0)
+before the first sound and SoundDevActiveIn when it is left (the level meters need it).
+
+If a driver call still does not return within 2 s, a new task takes the buttons, the player goes on without
+sound and shows the address of the call.

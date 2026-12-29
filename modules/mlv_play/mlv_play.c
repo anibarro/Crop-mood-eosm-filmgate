@@ -2030,6 +2030,14 @@ static void mlv_play_empty_buffer(frame_buf_t *buffer)
     buffer->frameSize = buffer->allocSize = 0;
 }
 
+/* the task with the buttons hangs in the sound driver: a new one takes over, without sound */
+static void mlpa_watch(void)
+{
+    if (!mlpa_hung()) return;
+    mlpu_sound_msg = mlpa_give_up();
+    task_create("mlv_play_osd_task", 0x15, 0x4000, mlpu_osd_task, (void *) ++mlpu_osd_gen);
+}
+
 static void mlv_play_render_task(uint32_t priv)
 {
     static frame_buf_t shown;              /* description of the frame being drawn */
@@ -2053,6 +2061,8 @@ static void mlv_play_render_task(uint32_t priv)
         {
             break;
         }
+
+        mlpa_watch();
 
         /* MLP8: the grid view uses the screen and the engine */
         if (mlpu_grid_active)
@@ -3812,7 +3822,8 @@ static void mlv_play_enter_playback(int start_paused)
      * rendering overlap instead of taking turns. */
     task_create("mlv_play_render", 0x1f, 0x4000, mlv_play_render_task, NULL);
     mlv_play_osd_running = 1;
-    if ((int) task_create("mlv_play_osd_task", 0x15, 0x4000, mlpu_osd_task, 0) & 1)
+    if (mlpa_hung()) mlpa_give_up();    /* while the player was left the last time */
+    if ((int) task_create("mlv_play_osd_task", 0x15, 0x4000, mlpu_osd_task, (void *) ++mlpu_osd_gen) & 1)
         mlv_play_osd_running = 0;       /* DryOS refused it (error codes are odd) */
     
     mlv_play_zoom = 0;
