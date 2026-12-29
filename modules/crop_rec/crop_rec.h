@@ -24,9 +24,6 @@ extern WEAK_FUNC(ret_0) int crop_rec_film_display_format();
 /* V10: how far crop_rec moved the LCD / HDMI 1080i picture to centre the frame on the screen, in the
  * 720 x 480 layer's px (film_screen_nudges); 0 when it did not. */
 extern WEAK_FUNC(ret_0) int crop_rec_screen_nudge(int * x, int * y);
-/* One line of Live View diagnostics for ML/LOGS/LVRECOV.LOG; returns a signature that changes
- * when the state does. */
-extern WEAK_FUNC(ret_0) int crop_rec_lv_transition_diag(char * buffer, int size);
 /* 1 when the active recording format is a FILM standard one (A35 ... 8mm): the shutter is shown
  * as an angle first.  0 for VIDEO, CROP MOOD and every other mode. */
 extern WEAK_FUNC(ret_0) int crop_rec_film_standard();

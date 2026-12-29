@@ -261,7 +261,6 @@ static void set_zoom(int zoom)
     prop_request_change_wait(PROP_LV_DISPSIZE, &zoom, 4, 1000);
 }
 
-int crop_rec_lv_transition_diag(char *buffer, int size);
 
 /* faster version than the one from ML core */
 static void set_lv_af_mode(int lv_af_mode)
@@ -4384,34 +4383,6 @@ static int patch_active = 0;
 
 int crop_rec_lv_transition_busy(void) { return 0; }
 
-/* Diagnostics for ML/LOGS/LVRECOV.LOG (written by mlv_lite when the returned signature changes,
- * never while recording): which output Canon is driving, and whether the preview route is set the
- * way the preset wants it.  For the HDMI problems of the V9 tests (black picture after a 1x3
- * switch, strip of artifacts in 2/3" 4:3), which cannot be seen from here. */
-static int lv_check_display_luma_max(void);
-static int lv_check_route_ok(void);
-int crop_rec_lv_transition_diag(char *buffer, int size)
-{
-    if (!buffer || size <= 0) return 0;
-    buffer[0] = '\0';
-    if (!is_EOSM || !lv || !PathDriveMode) return 0;
-
-    int out   = PathDriveMode->OutputType;  /* 0 LCD, 3 1080i full, 4 1080i info, 7 480p */
-    int pzoom = PathDriveMode->zoom;
-    int route = lv_check_route_ok();
-    int luma  = lv_check_display_luma_max();
-    snprintf(buffer, size,
-        "fg out=%d pzoom=%d preset=%d res=%d patch=%d route=%d luma=%d is=%x/%x/%x/%x/%x want=%x/%x/%x/%x/%x shift=%x/%d fit=%d",
-        out, pzoom, (int)CROP_PRESET_MENU, (int)crop_preset_1x1_res, patch_active, route, luma,
-        shamem_read(0xC0F11B8C), shamem_read(0xC0F11BCC), shamem_read(0xC0F11BC8),
-        shamem_read(0xC0F11ACC), shamem_read(0xC0F04210),
-        YUV_HD_S_H, YUV_HD_S_V, YUV_HD_S_V_E, YUV_LV_S_V, YUV_LV_Buf,
-        GetShiftValue(), Shift_Preview, crop_rec_preview_fit());
-    return (out & 15) | ((pzoom & 15) << 4) | (route << 8) | ((luma <= 20) << 9) |
-           (((int)CROP_PRESET_MENU & 15) << 10) | (((int)crop_preset_1x1_res & 15) << 14) |
-           ((patch_active & 1) << 18);
-}
-
 static void install_patches()
 {
     patch_hook_function(CMOS_WRITE, MEM_CMOS_WRITE, &cmos_hook, "crop_rec: CMOS[1,2,6] parameters hook");
@@ -6736,7 +6707,6 @@ static void *crop_rec_touch_exports[] __attribute__((used)) = {
     (void *)&crop_rec_menu_footer,
     (void *)&crop_rec_shutter_record,
     (void *)&crop_rec_lv_transition_busy,
-    (void *)&crop_rec_lv_transition_diag,
 };
 
 /* V10: Frame Guide sits on the Monitoring page, after Spot Meter (user) */
@@ -8006,7 +7976,7 @@ static int slim_photo_recent(int ms)
  * Canon's front buffer or dialog refresh, a Live View pause / resume, x10.
  * So: after such an event, and every 5 s, on these readouts, the preview rate is measured (how
  * often the displayed LV buffer changes) and, if it is near half the frame rate, AE / AWB go off and on once (and once
- * more, longer, if that was not enough).  Each fix is logged to ML/LOGS/RATEFIX.LOG.
+ * more, longer, if that was not enough).
  * Not the source: 0xC0F09000 (the only register the restart changed, 1 -> 0x80000000): written
  * directly it went back to 1 and the preview stayed slow (V10 test).  The source: the row count (rate
  * tests 2 and 3: a larger readout ran at full rate): Medium reads FILM_RATE_EXTRA_ROWS_MEDIUM more
@@ -8072,15 +8042,6 @@ static void ratefix_task(void * unused)
         after = ratefix_ok() ? ratefix_measure(500) : after;
     }
 
-    if (tries && !RECORDING)
-    {
-        char line[96];
-        int len = snprintf(line, sizeof(line), "res %d  fps %d.%d  before %d.%d  after %d.%d  (%d AE/AWB cycle%s)\n",
-            crop_preset_1x1_res, fps10 / 10, fps10 % 10, before / 10, before % 10, after / 10, after % 10,
-            tries, tries > 1 ? "s" : "");
-        FILE * f = FIO_CreateFileOrAppend("ML/LOGS/RATEFIX.LOG");
-        if (f) { FIO_WriteFile(f, line, len); FIO_CloseFile(f); }
-    }
     ratefix_running = 0;
 }
 
